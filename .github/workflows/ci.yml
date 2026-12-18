@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  check:
+    name: Rust (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust toolchain
+        run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+      - name: Show Rust versions
+        run: |
+          rustc --version
+          cargo --version
+      - name: Check Rust project
+        run: sh scripts/check.sh
+      - name: Build native desktop and exercise packaged CLI
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            python -m venv .venv
+            PYTHON=.venv/Scripts/python.exe
+          else
+            python3 -m venv .venv
+            PYTHON=.venv/bin/python
+          fi
+          "$PYTHON" -m pip install -r scripts/requirements-build.txt
+          "$PYTHON" scripts/package.py

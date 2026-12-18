@@ -1,0 +1,66 @@
+# Project Scripts
+
+| 入口 | 用途 | 运行目录与参数 | 输出和影响 |
+| --- | --- | --- | --- |
+| [check.sh](check.sh) | 依次执行 Rust 格式检查、Clippy、测试和构建 | 根目录执行 `sh scripts/check.sh`；脚本自行切换到项目根目录，无参数 | 失败时立即退出；构建和测试写入 `target/`；不修改源码格式 |
+
+macOS 和 Windows 的 [CI](../.github/workflows/ci.yml) 都运行此脚本。使用 rustup 安装[项目工具链](../rust-toolchain.toml)指定的 Rust stable、rustfmt 和 Clippy。首次构建可能需要下载依赖。如果 [Cargo.lock](../Cargo.lock) 缺失或与 [Cargo.toml](../Cargo.toml) 不一致，`--locked` 会让检查失败。
+
+Windows 本地可使用 Git Bash 运行脚本，也可在项目根目录用 PowerShell 依次执行以下命令。
+
+```powershell
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+cargo test --workspace --all-features --locked
+cargo build --workspace --all-targets --all-features --locked
+```
+
+以上检查只覆盖 Rust 工程。下方的打包流程会额外验证内置下载引擎。
+
+## 本机打包与验收
+
+要求 macOS Apple Silicon 或 Windows x64，使用对应本机架构的 Rust、Python 3.11–3.14 及编译工具。Windows 需要 MSVC 和 Windows SDK，macOS 使用 Xcode 命令行工具。仓库根目录下新建专用虚拟环境，已有其他用途的环境请另选目录。
+
+```sh
+python3 -m venv .venv
+.venv/bin/python -m pip install -r scripts/requirements-build.txt
+.venv/bin/python scripts/package.py
+```
+
+Windows PowerShell 可使用以下命令。
+
+```powershell
+py -3 -m venv .venv
+.venv\Scripts\python.exe -m pip install -r scripts/requirements-build.txt
+.venv\Scripts\python.exe scripts/package.py
+```
+
+脚本编译 release，按原版 `gallery_dl/__main__.py` 打包 onedir 引擎，收集源码和许可，并在每次新建的 `target/desktop-*/` 内生成分发目录和 ZIP。macOS 生成临时签名的 `Gilgamesh.app`，引擎在 `Contents/Resources/engine`。Windows 使用 `Gilgamesh.exe` 同级的 `engine`。保留整个目录。当前不进行公证、正式签名、上传或发布。手动触发 CI 时两个平台都执行此过程。
+
+原版 CLI 冒烟测试只监听 127.0.0.1，使用独立临时目录和归档，核对下载、移走文件后跳过、另存副本及停止。可指定绝对路径 `GILGAMESH_GALLERY_DL` 后单独执行 `cargo test --locked loopback_download -- --ignored`。另有可选的 `cargo test --locked native_trash_disposable_fixture -- --ignored`，会将一个临时文件移入系统废纸篓或回收站，不清空回收站。
+
+验收时用临时图片目录测试选取、预览、重命名和重启恢复。检查取消移除、权限失败和没有回收站的磁盘。真实授权仅使用明确获准的测试账号，另行记录平台、版本与结果。单机测试不能替代另一平台的验收。
+
+## 生成支持更新的发行包
+
+默认的 `scripts/package.py` 继续生成手动升级的本机 ZIP。发行构建使用同一虚拟环境，增加 `--updates`，从 `Cargo.toml` 读取正式三段版本号。macOS 使用系统 tar、Xcode 命令行工具和 hdiutil，Windows 需要 NSIS 3 和 MSVC。SDK 来自上游固定版本的 GitHub Release，使用前验证 SHA-256。离线构建可把 `GILGAMESH_UPDATE_ARCHIVE` 指向原版 Sparkle tar.xz 或 WinSparkle ZIP。
+
+```sh
+python scripts/package.py --updates --output dist
+python scripts/test_updates.py
+```
+
+在激活的虚拟环境执行，`dist` 应为新目录。构建只需公开的 `GILGAMESH_UPDATE_PUBLIC_KEY`。macOS 生成含 Sparkle 的 DMG，Windows 生成 WinSparkle 安装版和无 DLL 的便携 ZIP。安装版位于当前用户的 Programs 目录，升级和卸载保留外部的数据库、图库、凭据与归档。已有手动版需先手动安装一次。开发版直接打开 GitHub Releases，不读取签名密钥。
+
+### 签名及发布
+
+1. 在受信任的发布环境用 Sparkle 2.11 的 `generate_keys` 创建专用 Ed25519 密钥对并离线备份。向仓库变量 `GILGAMESH_UPDATE_PUBLIC_KEY` 写入 Base64 公钥。给受保护的 `desktop-release` 环境配置同名密钥对的私密变量 `GILGAMESH_UPDATE_PRIVATE_KEY`，格式为新的 32 字节种子的 Base64。只允许可信版本标签访问该环境。私钥禁止放在仓库、构建参数、日志或产物中。不要在升级时临时更换公钥。
+2. 更新 Cargo 版本、锁文件与变更记录。在分支手动触发 **Prepare desktop update** 可验证双端打包。正式发布时在相同提交创建匹配版本的 `vX.Y.Z` 标签，选择该标签手动触发。构建阶段不接触私钥。两个构建任务分别写入内部清单，记录版本、架构、公钥、提交及包摘要。签名阶段从两个构建产物生成更新清单和 SHA256SUMS，只创建 GitHub Release 草稿。
+3. 签名脚本在 macOS 运行，入口为 `python3 scripts/appcast.py dist vX.Y.Z`。它核对标签、文件集和双端构建清单、通过 CryptoKit 校对公钥、通过 Sparkle 的 sign_update 对 DMG 和 EXE 签名及验签，还会对 macOS 清单签名。两端分别使用固定的 `appcast-macos.xml` 和 `appcast-windows.xml`，下载地址固定到具体版本。设置 `SPARKLE_SIGN_TOOL` 为本机 sign_update 绝对路径可运行篡改测试。
+4. 手动核对草稿内三个安装包、两个 XML 和校验和，完成双端升级验证后再发布为 Latest。不要用缺少任一清单的版本替换 Latest。不要修改已签名文件。系统代码签名和公证不在这条流程内。
+
+### 验收与恢复
+
+- 用隔离测试账号和测试签名密钥，验证真实来源下载、全新安装以及从上一版升级。检查权限拒绝、损坏包、断网、跳过和取消。确认用户关闭自动检查后不会自动发请求，手动入口仍然生效。
+- 先打开更新提示，再启动一个长任务。执行中和停止收尾时都必须拒绝安装。任务结束不会自动重启。空闲时再次操作，核对版本、设置、账号、旧队列、资源库、远端同步与 gallery-dl 去重。Windows 另验便携版与卸载。
+- 安装失败时退出应用后从可信发布页手动重新安装，保留数据目录。签名失败时先核查密钥及包，禁止关闭校验。升级涉及数据格式变化时先验证旧快照兼容性和迁移备份。当前版本只加带默认值的更新偏好，无需改写旧队列。

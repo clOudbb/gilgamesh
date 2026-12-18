@@ -1,0 +1,347 @@
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    time::SystemTime,
+};
+
+#[derive(Clone, Debug)]
+pub struct Entry {
+    pub path: PathBuf,
+    pub size: u64,
+    pub modified: Option<SystemTime>,
+    pub dimensions: Option<(u32, u32)>,
+}
+
+impl Entry {
+    pub fn name(&self) -> String {
+        self.path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned()
+    }
+    pub fn extension(&self) -> String {
+        self.path
+            .extension()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_ascii_lowercase()
+    }
+}
+
+#[derive(Default)]
+pub struct Library {
+    pub items: Vec<Entry>,
+    pub unreadable: usize,
+}
+
+pub fn validate_folder(root: &Path, private: &Path) -> io::Result<()> {
+    if !root.is_absolute()
+        || !root.is_dir()
+        || root.canonicalize()?.starts_with(private.canonicalize()?)
+    {
+        return Err(io::Error::other("请选择应用数据目录之外的文件夹"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub fn scan(root: &Path) -> io::Result<Library> {
+    let other = tempfile::tempdir()?;
+    browse(root, other.path())
+}
+
+pub fn browse(root: &Path, private: &Path) -> io::Result<Library> {
+    validate_folder(root, private)?;
+    let private = private.canonicalize()?;
+    let base = root.canonicalize()?;
+    let excluded = private.strip_prefix(&base).ok().map(|rel| root.join(rel));
+    let mut library = Library::default();
+    let mut pending = vec![fs::read_dir(root)?];
+    while let Some(directory) = pending.pop() {
+        for result in directory {
+            let Ok(file) = result else {
+                library.unreadable += 1;
+                continue;
+            };
+            let name = file.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with('.')
+                || name.ends_with(".part")
+                || name.eq_ignore_ascii_case("Thumbs.db")
+            {
+                continue;
+            }
+            let Ok(meta) = file.metadata() else {
+                library.unreadable += 1;
+                continue;
+            };
+            let path = file.path();
+            if excluded.as_ref() == Some(&path) {
+                continue;
+            }
+            if meta.is_dir() {
+                match fs::read_dir(path) {
+                    Ok(dir) => pending.push(dir),
+                    Err(_) => library.unreadable += 1,
+                }
+            } else if meta.is_file() {
+                let dimensions = image::image_dimensions(&path)
+                    .ok()
+                    .filter(|(w, h)| *w > 0 && *h > 0);
+                library.items.push(Entry {
+                    path,
+                    size: meta.len(),
+                    modified: meta.modified().ok(),
+                    dimensions,
+                });
+            }
+        }
+    }
+    library
+        .items
+        .sort_by(|a, b| b.modified.cmp(&a.modified).then(a.path.cmp(&b.path)));
+    Ok(library)
+}
+
+pub const GAP: f32 = 10.;
+pub type Row = Vec<(usize, f32)>;
+
+// Use fixed row heights for virtualization. Oversize panoramas get a row of their own.
+pub fn layout(files: &[Entry], indices: &[usize], width: f32, height: f32) -> Vec<Row> {
+    let mut rows = Vec::new();
+    let mut current = Vec::new();
+    let mut used = 0.;
+    for &i in indices {
+        let ratio = files[i].dimensions.map_or(1., |(w, h)| w as f32 / h as f32);
+        let w = (ratio * height).clamp(58., width.max(58.));
+        if !current.is_empty() && used + w > width {
+            rows.push(std::mem::take(&mut current));
+            used = 0.;
+        }
+        current.push((i, w));
+        used += w + GAP;
+    }
+    if !current.is_empty() {
+        rows.push(current)
+    }
+    rows
+}
+#[derive(Clone, Copy, PartialEq)]
+pub enum Kind {
+    All,
+    Images,
+    Files,
+}
+#[derive(Clone, Copy)]
+pub enum Order {
+    Recent,
+    Name,
+    Size,
+}
+impl Library {
+    pub fn find(&self, query: &str, kind: Kind, order: Order) -> Vec<usize> {
+        let query = query.trim().to_lowercase();
+        let mut result: Vec<_> = self
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| {
+                (kind == Kind::All || (kind == Kind::Images) == item.dimensions.is_some())
+                    && (query.is_empty() || item.name().to_lowercase().contains(&query))
+            })
+            .map(|(i, _)| i)
+            .collect();
+        match order {
+            Order::Name => result.sort_by_cached_key(|&i| self.items[i].name().to_lowercase()),
+            Order::Size => result.sort_by_key(|&i| std::cmp::Reverse(self.items[i].size)),
+            Order::Recent => {}
+        }
+        result
+    }
+}
+
+pub fn adjacent(indices: &[usize], current: Option<usize>, delta: isize) -> Option<usize> {
+    let pos = current
+        .and_then(|i| indices.iter().position(|&v| v == i))
+        .map_or(0, |p| p.saturating_add_signed(delta));
+    indices.get(pos).or_else(|| indices.last()).copied()
+}
+
+impl Entry {
+    fn verify(&self, root: &Path, private: &Path) -> io::Result<()> {
+        let metadata = self.path.symlink_metadata()?;
+        if !metadata.is_file()
+            || metadata.len() != self.size
+            || metadata.modified().ok() != self.modified
+            || !self.path.canonicalize()?.starts_with(root.canonicalize()?)
+            || self
+                .path
+                .canonicalize()?
+                .starts_with(private.canonicalize()?)
+        {
+            return Err(io::Error::other("文件已变更，请刷新目录"));
+        }
+        Ok(())
+    }
+    pub fn rename(&self, root: &Path, private: &Path, name: &str) -> io::Result<PathBuf> {
+        self.verify(root, private)?;
+        if name.is_empty()
+            || name.starts_with('.')
+            || name.ends_with([' ', '.'])
+            || name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|'])
+            || name.contains(char::is_control)
+        {
+            return Err(io::Error::other("请使用有效文件名，不含路径或特殊字符"));
+        }
+        let dest = self.path.with_file_name(name);
+        if self.path == dest {
+            return Ok(dest);
+        }
+        // std::fs::rename can replace a concurrent writer. Link first, fail closed on unsupported volumes.
+        fs::hard_link(&self.path, &dest)?;
+        fs::remove_file(&self.path)
+            .map_err(|_| io::Error::other("已创建新名称，但旧名称仍在，请刷新目录"))?;
+        Ok(dest)
+    }
+    pub fn trash(&self, root: &Path, private: &Path) -> io::Result<()> {
+        self.verify(root, private)?;
+        #[cfg(target_os = "macos")]
+        let result = {
+            use trash::macos::{DeleteMethod, TrashContextExtMacos};
+            let mut context = trash::TrashContext::default();
+            context.set_delete_method(DeleteMethod::NsFileManager);
+            context.delete(&self.path)
+        };
+        #[cfg(not(target_os = "macos"))]
+        let result = trash::delete(&self.path);
+        result.map_err(|_| io::Error::other("无法移至废纸篓或回收站，请检查权限和磁盘支持"))
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn existing_pictures_and_new_files_belong_to_the_same_folder_view() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let albums = root.join("作品");
+        fs::create_dir(&albums).unwrap();
+        let png = image::RgbImage::new(8, 5);
+        for i in 0..100 {
+            png.save(albums.join(format!("{i}.png"))).unwrap();
+        }
+        let files = scan(root).unwrap();
+        assert_eq!(files.items.len(), 100);
+        for i in 0..20 {
+            png.save(root.join(format!("{i}.jpg"))).unwrap();
+        }
+        fs::write(root.join("unfinished.png.part"), []).unwrap();
+        let files = scan(root).unwrap();
+        assert_eq!(files.find("", Kind::Images, Order::Recent).len(), 120);
+        assert_eq!(files.items.len(), 120);
+    }
+
+    #[test]
+    fn packed_rows_fit_the_viewport_and_preserve_order() {
+        let items = [2., 1., 0.6, 3.5, 0.35, 1.].map(|ratio| Entry {
+            path: "x.jpg".into(),
+            size: 0,
+            modified: None,
+            dimensions: Some(((ratio * 100.) as u32, 100)),
+        });
+        let rows = layout(&items, &[0, 1, 2, 3, 4, 5], 460., 148.);
+        let mut order = Vec::new();
+        for row in rows {
+            let mut width = 0.;
+            for (index, w) in row {
+                order.push(index);
+                width += w + GAP;
+            }
+            assert!(width - GAP <= 461.);
+        }
+        assert_eq!(order, (0..6).collect::<Vec<_>>());
+    }
+}
+#[cfg(test)]
+mod operations {
+    use super::*;
+    #[test]
+    #[ignore = "moves one disposable fixture into the native trash"]
+    fn native_trash_disposable_fixture() {
+        let root = tempfile::tempdir().unwrap();
+        let private = tempfile::tempdir().unwrap();
+        let fixture = root.path().join("Gilgamesh-临时回收测试.txt");
+        fs::write(&fixture, b"disposable").unwrap();
+        let entry = browse(root.path(), private.path()).unwrap().items.remove(0);
+        entry.trash(root.path(), private.path()).unwrap();
+        assert!(!fixture.exists());
+    }
+    #[test]
+    fn exclude_app_data_even_when_browsing_its_parent() {
+        let root = tempfile::tempdir().unwrap();
+        let private = root.path().join("data");
+        fs::create_dir(&private).unwrap();
+        fs::write(private.join("archive.sqlite3"), b"private").unwrap();
+        let file = scan(root.path()).unwrap().items.remove(0);
+        assert!(browse(root.path(), &private).unwrap().items.is_empty());
+        assert!(browse(&private, &private).is_err());
+        assert!(file.rename(root.path(), &private, "changed").is_err());
+    }
+    #[test]
+    fn filter_and_select_within_visible_results() {
+        let root = tempfile::tempdir().unwrap();
+        for name in ["B.Png", "A.txt", "Ab.png"] {
+            fs::write(root.path().join(name), b"a").unwrap();
+        }
+        let mut list = scan(root.path()).unwrap();
+        for e in &mut list.items {
+            if e.extension() == "png" {
+                e.dimensions = Some((16, 16))
+            }
+        }
+        let indices = list.find("B", Kind::Images, Order::Name);
+        assert_eq!(
+            indices
+                .iter()
+                .map(|&i| list.items[i].name())
+                .collect::<Vec<_>>(),
+            ["Ab.png", "B.Png"]
+        );
+        assert_eq!(adjacent(&indices, Some(indices[0]), 1), Some(indices[1]));
+        assert_eq!(adjacent(&[], None, -1), None);
+        assert_eq!(list.find("", Kind::Files, Order::Size).len(), 1);
+    }
+    #[test]
+    fn rename_only_changes_the_selected_file_and_never_overwrites() {
+        let root = tempfile::tempdir().unwrap();
+        let private = tempfile::tempdir().unwrap();
+        let first = root.path().join("A.png");
+        fs::write(&first, "first").unwrap();
+        let second = root.path().join("B.png");
+        fs::write(&second, "backup").unwrap();
+        let file = scan(root.path())
+            .unwrap()
+            .items
+            .into_iter()
+            .find(|e| e.path == first)
+            .unwrap();
+        for name in [
+            "", ".", "..", "../c", "a/b", r"a\b", "x:y", "B.png", "  ", ".hidden",
+        ] {
+            assert!(
+                file.rename(root.path(), private.path(), name).is_err(),
+                "{name}"
+            );
+        }
+        assert_eq!(fs::read_to_string(second).unwrap(), "backup");
+        let renamed = file
+            .rename(root.path(), private.path(), "有 空格.png")
+            .unwrap();
+        assert_eq!(fs::read_to_string(renamed).unwrap(), "first");
+        assert!(!first.exists());
+        fs::write(&first, "replacement").unwrap();
+        assert!(file.rename(root.path(), private.path(), "new").is_err());
+    }
+}
