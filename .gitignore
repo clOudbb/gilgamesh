@@ -1,0 +1,64 @@
+# Rust build and coverage outputs. Cargo.lock is tracked for this application.
+target/
+coverage/
+*.profraw
+*.profdata
+
+# Desktop release packages and portable build verification.
+/dist/
+/portable/
+
+# Python research and future worker development environments.
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local configuration, credentials, and signing material.
+.env
+.env.*
+!.env.example
+*.local
+*.local.*
+*.pem
+*.key
+*.p12
+*.pfx
+*.mobileprovision
+/cookies.txt
+/credentials/
+
+# Logs and temporary files.
+*.log
+*.log.*
+*.tmp
+*.bak
+*.orig
+*.rej
+*~
+*.swp
+*.swo
+
+# OS, editor, and local agent state.
+.DS_Store
+Thumbs.db
+Desktop.ini
+.idea/
+.vscode/
+/.claude/
+/.codex/
+/.codex-*/
+/.opencode/
+/.scratch/
+
+# Local development notes, research, and tools.
+/AGENTS.md
+/ARCHITECTURE.md
+/CONTRIBUTING.md
+/DEPENDENCIES.md
+/DESIGN.md
+/docs/
+/tools/
