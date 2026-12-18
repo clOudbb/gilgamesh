@@ -8,7 +8,7 @@ publish = false
 
 [dependencies]
 directories = "6"
-gpui-kit = "=0.9.1"
+gpui-kit = "=1.0.0"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp"] }
 keyring = { version = "3.6.3", features = ["apple-native", "windows-native"] }
 process-wrap = { version = "11.1", features = ["std"] }
