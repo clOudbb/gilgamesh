@@ -1,4 +1,7 @@
-use crate::core::{Account, Check, Queue, Remote, Secrets, Source};
+mod folders;
+pub use folders::{Enqueue, FolderConflict, FolderStamp, LibraryKey};
+
+use crate::core::{Account, Check, Queue, Remote, Secrets};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -8,7 +11,7 @@ use std::{
 };
 use tempfile::NamedTempFile;
 
-#[derive(Serialize, Deserialize, Default)]
+#[derive(Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct Data {
     pub updates: crate::update::Preferences,
@@ -20,6 +23,8 @@ pub struct Data {
     pub queue: Queue,
     pub accounts: Vec<Account>,
     pub dark: Option<bool>,
+    pub recent_tags: Vec<String>,
+    pub preview_mode: crate::library::PreviewMode,
 }
 
 impl Data {
@@ -43,6 +48,13 @@ impl Data {
         }
         self.folder = Some(path);
         self.selected = None;
+    }
+    fn remember_tags(&mut self, tags: Vec<String>) {
+        for tag in tags {
+            self.recent_tags.retain(|item| item != &tag);
+            self.recent_tags.insert(0, tag);
+            self.recent_tags.truncate(10);
+        }
     }
     pub fn numbers(&self, engine: &str) -> BTreeMap<String, u32> {
         self.settings.get(engine).cloned().unwrap_or_default()
@@ -83,70 +95,6 @@ impl Store {
         })
     }
 
-    pub fn enqueue(
-        &mut self,
-        mut plan: crate::core::Plan,
-        urls: Vec<url::Url>,
-        vault: &dyn Secrets,
-    ) -> Check<()> {
-        let first = urls.first().ok_or("请填写链接")?;
-        if plan.name.is_empty() {
-            plan.name = first
-                .host_str()
-                .unwrap_or("Download")
-                .trim_start_matches("www.")
-                .into();
-            if let Some(part) = first
-                .path_segments()
-                .and_then(|mut p| p.rfind(|s| !s.is_empty()))
-            {
-                plan.name.push_str(" · ");
-                plan.name.extend(part.chars().take(32));
-            }
-        }
-        let prefix = plan
-            .name
-            .chars()
-            .filter(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))
-            .take(40)
-            .collect::<String>();
-        // Allocate a unique, initially empty directory, never merge with existing files.
-        let dir = tempfile::Builder::new()
-            .prefix(&format!("{prefix}-"))
-            .tempdir_in(&plan.folder)
-            .map_err(|_| "无法创建资源库子目录，请检查保存位置和写入权限")?;
-        plan.folder = dir.path().to_owned();
-        plan.options.numbers = self.data.numbers(&plan.engine);
-        let before = self.data.queue.clone();
-        self.data.queue.submit(plan.clone(), urls, vault)?;
-        let tasks = &self.data.queue.tasks[before.tasks.len()..];
-        let id = tasks[0].batch;
-        let sources = tasks
-            .iter()
-            .map(|t| Source {
-                url: t.url.clone(),
-                url_key: t.url_key.clone(),
-            })
-            .collect();
-        plan.options.numbers.clear();
-        plan.options.fresh = false;
-        let previous = self.data.selected.replace(id);
-        self.data.remotes.push(Remote { id, plan, sources });
-        if self.save().is_err() {
-            for t in &self.data.queue.tasks[before.tasks.len()..] {
-                if let Some(key) = &t.url_key {
-                    let _ = vault.forget(key);
-                }
-            }
-            self.data.selected = previous;
-            self.data.remotes.pop();
-            self.data.queue = before;
-            return Err("无法保存队列，任务未提交，请检查空间和写入权限");
-        }
-        let _ = dir.keep();
-        Ok(())
-    }
-
     pub fn sync(&mut self) -> Check<()> {
         let remote = self.data.remote().ok_or("本地库只能刷新文件夹")?.clone();
         if !remote.plan.folder.is_dir() || remote.plan.folder.is_symlink() {
@@ -180,29 +128,27 @@ impl Store {
                 .iter()
                 .find(|t| t.id == id)
                 .and_then(|t| t.url_key.as_deref())
-                && !self
-                    .data
-                    .remotes
-                    .iter()
-                    .flat_map(|r| &r.sources)
-                    .any(|s| s.url_key.as_deref() == Some(key))
-                && !self
-                    .data
-                    .queue
-                    .tasks
-                    .iter()
-                    .any(|t| t.url_key.as_deref() == Some(key))
+                && !self.data.uses_link(key)
             {
                 vault.forget(key)?
             }
         }
         Ok(())
     }
-    pub fn save(&self) -> io::Result<()> {
+    fn snapshot(&self, data: &Data) -> io::Result<NamedTempFile> {
+        let path = self.root.join("state.json");
+        if path.try_exists()? && !path.is_file() {
+            return Err(io::Error::other("Invalid state file"));
+        }
         let file = NamedTempFile::new_in(&self.root)?;
-        serde_json::to_writer(&file, &self.data)?;
+        serde_json::to_writer(&file, data)?;
         file.as_file().sync_all()?;
-        file.persist(self.root.join("state.json"))?;
+        Ok(file)
+    }
+
+    pub fn save(&self) -> io::Result<()> {
+        self.snapshot(&self.data)?
+            .persist(self.root.join("state.json"))?;
         Ok(())
     }
 }
@@ -249,12 +195,239 @@ mod tests {
             Ok(())
         }
     }
+    fn download(parent: &Path, name: &str) -> Plan {
+        Plan {
+            engine: "fixture".into(),
+            revision: 1,
+            name: name.into(),
+            folder: parent.into(),
+            options: Options::default(),
+            account: None,
+        }
+    }
+
+    #[test]
+    fn recent_tags_are_unique_ordered_and_saved_only_with_accepted_downloads() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("state");
+        let mut db = Store::open(root.clone()).unwrap();
+        let vault = Memory(RefCell::default());
+        let mut submit = |name, tags| {
+            db.enqueue(
+                download(dir.path(), name),
+                vec![parse_url("https://example.test/artist").unwrap()],
+                &vault,
+                None,
+                tags,
+            )
+        };
+        assert!(matches!(
+            submit("first", (1..=11).map(|i| i.to_string()).collect()),
+            Ok(Enqueue::Queued(None))
+        ));
+        assert!(matches!(
+            submit("second", vec!["2".into(), "海".into(), "2".into()]),
+            Ok(Enqueue::Queued(None))
+        ));
+        assert!(matches!(
+            submit("second", vec!["cancelled".into()]),
+            Ok(Enqueue::Conflict(_))
+        ));
+        let expected = ["2", "海", "11", "10", "9", "8", "7", "6", "5", "4"];
+        assert_eq!(db.data.recent_tags, expected);
+        drop(db);
+        assert_eq!(Store::open(root).unwrap().data.recent_tags, expected);
+    }
+
+    #[test]
+    fn removing_local_and_remote_links_preserves_files_and_queue_across_restart() {
+        let vault = Memory(RefCell::default());
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("state");
+        let mut db = Store::open(root.clone()).unwrap();
+        let local = dir.path().join("Pictures");
+        fs::create_dir(&local).unwrap();
+        fs::write(local.join("original"), "local").unwrap();
+        db.data.select_local(local.clone());
+        let url = parse_url("https://example.test/photo?key=private").unwrap();
+        assert!(matches!(
+            db.enqueue(
+                download(&local, "Album"),
+                vec![url.clone()],
+                &vault,
+                None,
+                vec![]
+            ),
+            Ok(Enqueue::Queued(None))
+        ));
+        let remote = local.join("Album");
+        fs::write(remote.join("original"), "remote").unwrap();
+        let key = LibraryKey::Remote(db.data.selected.unwrap());
+        let secret = db.data.queue.tasks[0].url_key.clone().unwrap();
+        assert!(db.folder_stamp(&remote, Some(&key)).is_err());
+        db.remove_library(&key, None, &vault).unwrap();
+        assert_eq!(db.data.current_folder(), Some(local.as_path()));
+        drop(db);
+
+        let mut db = Store::open(root.clone()).unwrap();
+        assert!(db.data.remotes.is_empty());
+        assert_eq!(vault.load(&secret).unwrap(), url.as_str());
+        assert_eq!(db.data.queue.tasks.len(), 1);
+        db.remove(1, &vault).unwrap();
+        assert!(vault.load(&secret).is_err());
+        db.remove_library(&LibraryKey::Local(local.clone()), None, &vault)
+            .unwrap();
+        drop(db);
+
+        let db = Store::open(root).unwrap();
+        assert!(db.data.current_folder().is_none());
+        assert!(db.data.locals.is_empty());
+        assert_eq!(fs::read(local.join("original")).unwrap(), b"local");
+        assert_eq!(fs::read(remote.join("original")).unwrap(), b"remote");
+    }
+
+    #[test]
+    fn explicit_and_generated_names_require_confirmation_before_any_changes() {
+        let vault = Memory(RefCell::default());
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Store::open(dir.path().join("state")).unwrap();
+        let urls = vec![parse_url("https://www.example.test/photo?key=private").unwrap()];
+        for (input, name) in [(" Album ", "Album"), ("", "example.test · photo")] {
+            let plan = download(dir.path(), input);
+            let path = dir.path().join(name);
+            fs::create_dir(&path).unwrap();
+            fs::write(path.join("old"), b"original").unwrap();
+            let Enqueue::Conflict(conflict) = db
+                .enqueue(plan.clone(), urls.clone(), &vault, None, vec![])
+                .unwrap()
+            else {
+                panic!("queued without confirmation")
+            };
+            assert_eq!(conflict.path, path);
+            let stamp = conflict.replace.unwrap();
+            assert!(!db.root.join("state.json").exists());
+            assert!(vault.0.borrow().is_empty());
+            assert_eq!(fs::read(path.join("old")).unwrap(), b"original");
+            fs::rename(&path, dir.path().join(format!("{name}-saved"))).unwrap();
+            fs::create_dir(&path).unwrap();
+            fs::write(path.join("new"), b"new").unwrap();
+            assert!(
+                db.enqueue(plan, urls.clone(), &vault, Some(&stamp), vec![])
+                    .is_err()
+            );
+            assert_eq!(fs::read(path.join("new")).unwrap(), b"new");
+            assert!(db.data.queue.tasks.is_empty());
+            assert!(db.data.remotes.is_empty());
+            assert!(vault.0.borrow().is_empty());
+        }
+        assert!(matches!(
+            db.enqueue(download(dir.path(), "Renamed"), urls, &vault, None, vec![]),
+            Ok(Enqueue::Queued(None))
+        ));
+        assert!(dir.path().join("Renamed").is_dir());
+    }
+
+    #[test]
+    fn protected_targets_and_failed_saves_keep_the_original_folder() {
+        let vault = Memory(RefCell::default());
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Store::open(dir.path().join("state")).unwrap();
+        let urls = vec![parse_url("https://example.test/photo").unwrap()];
+        for name in ["..", "../outside", "a/b", "a\\b", "CON.txt"] {
+            assert!(
+                db.enqueue(
+                    download(dir.path(), name),
+                    urls.clone(),
+                    &vault,
+                    None,
+                    vec![]
+                )
+                .is_err()
+            );
+        }
+        let local = dir.path().join("local");
+        let inner = local.join("inner");
+        fs::create_dir_all(&inner).unwrap();
+        let file = local.join("photo");
+        fs::write(&file, "original").unwrap();
+        assert!(db.folder_stamp(&file, None).is_err());
+        assert!(db.folder_stamp(&db.root, None).is_err());
+        assert!(db.folder_stamp(dir.path(), None).is_err());
+        #[cfg(unix)]
+        {
+            let alias = dir.path().join("alias");
+            std::os::unix::fs::symlink(&local, &alias).unwrap();
+            assert!(db.folder_stamp(&alias, None).is_err());
+        }
+        db.data.select_local(local.clone());
+        let key = LibraryKey::Local(local.clone());
+        let stamp = db.folder_stamp(&local, Some(&key)).unwrap();
+        db.data.select_local(inner.clone());
+        assert!(db.remove_library(&key, Some(&stamp), &vault).is_err());
+        assert!(db.folder_stamp(&local, None).is_err());
+        db.remove_library(&LibraryKey::Local(inner), None, &vault)
+            .unwrap();
+        fs::rename(db.root.join("state.json"), db.root.join("saved")).unwrap();
+        fs::create_dir(db.root.join("state.json")).unwrap();
+        assert!(db.remove_library(&key, Some(&stamp), &vault).is_err());
+        assert_eq!(db.data.current_folder(), Some(local.as_path()));
+        assert_eq!(fs::read(file).unwrap(), b"original");
+    }
+
+    #[test]
+    #[ignore = "moves only newly created disposable test folders to the system trash"]
+    fn confirmed_replacement_and_checked_deletion_move_whole_folders_to_trash() {
+        let vault = Memory(RefCell::default());
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Store::open(dir.path().join("state")).unwrap();
+        let urls = vec![parse_url("https://example.test/photo?key=private").unwrap()];
+        let plan = download(dir.path(), "Gilgamesh-test-remote");
+        let target = plan.folder.join(&plan.name);
+        assert!(matches!(
+            db.enqueue(plan.clone(), urls.clone(), &vault, None, vec![]),
+            Ok(Enqueue::Queued(None))
+        ));
+        fs::write(target.join("old"), b"old").unwrap();
+        db.remove(1, &vault).unwrap();
+        let Enqueue::Conflict(conflict) = db
+            .enqueue(plan.clone(), urls.clone(), &vault, None, vec![])
+            .unwrap()
+        else {
+            panic!("missing overwrite confirmation")
+        };
+        let stamp = conflict.replace.unwrap();
+        assert_eq!(stamp.linked, Some(LibraryKey::Remote(1)));
+        assert!(matches!(
+            db.enqueue(plan, urls, &vault, Some(&stamp), vec![]),
+            Ok(Enqueue::Queued(None))
+        ));
+        assert!(target.is_dir());
+        assert!(!target.join("old").exists());
+        assert_eq!(db.data.remotes.len(), 1);
+        assert_eq!(vault.0.borrow().len(), 1);
+        let id = db.data.selected.unwrap();
+        db.remove(id, &vault).unwrap();
+        let local = dir.path().join("Gilgamesh-test-local");
+        fs::create_dir(&local).unwrap();
+        db.data.select_local(local.clone());
+        for key in [LibraryKey::Local(local), LibraryKey::Remote(id)] {
+            let path = db.data.library_path(&key).unwrap().to_owned();
+            fs::create_dir(path.join("nested")).unwrap();
+            fs::write(path.join("nested/extra"), "unindexed").unwrap();
+            let stamp = db.folder_stamp(&path, Some(&key)).unwrap();
+            db.remove_library(&key, Some(&stamp), &vault).unwrap();
+            assert!(!path.exists());
+        }
+        assert!(db.data.current_folder().is_none());
+        assert!(vault.0.borrow().is_empty());
+    }
+
     #[test]
     fn secret_url_snapshot_and_write_failure_are_isolated() {
         let vault = Memory(RefCell::default());
         let dir = tempfile::tempdir().unwrap();
         let mut db = Store::open(dir.path().into()).unwrap();
-        let p = Plan {
+        let mut p = Plan {
             engine: "fixture".into(),
             revision: 1,
             name: "".into(),
@@ -263,12 +436,21 @@ mod tests {
             account: None,
         };
         let links = vec![parse_url("https://example.test/p?key=very-secret").unwrap()];
-        db.enqueue(p.clone(), links.clone(), &vault).unwrap();
+        assert!(matches!(
+            db.enqueue(p.clone(), links.clone(), &vault, None, vec![])
+                .unwrap(),
+            Enqueue::Queued(None)
+        ));
         let state = dir.path().join("state.json");
         assert!(!fs::read_to_string(&state).unwrap().contains("very-secret"));
         fs::rename(&state, dir.path().join("before")).unwrap();
         fs::create_dir(&state).unwrap();
-        assert!(db.enqueue(p, links, &vault).is_err());
+        p.name = "Other".into();
+        assert!(
+            db.enqueue(p, links, &vault, None, vec!["unsaved".into()])
+                .is_err()
+        );
+        assert!(db.data.recent_tags.is_empty());
         assert!(db.remove(1, &vault).is_err());
         assert_eq!(db.data.queue.tasks.len(), 1);
         assert_eq!(vault.0.borrow().len(), 1);
@@ -309,7 +491,11 @@ mod tests {
         db.data
             .settings
             .insert("fixture".into(), [("limit".to_owned(), 5)].into());
-        db.enqueue(plan.clone(), links.clone(), &vault).unwrap();
+        assert!(matches!(
+            db.enqueue(plan.clone(), links.clone(), &vault, None, vec![])
+                .unwrap(),
+            Enqueue::Queued(None)
+        ));
         let path = db.data.current_folder().unwrap().to_path_buf();
         assert_eq!(path.parent(), Some(local.as_path()));
         assert!(db.sync().is_err());
@@ -340,7 +526,11 @@ mod tests {
                 .contains("private")
         );
         plan.options.author = None;
-        db.enqueue(plan, links, &vault).unwrap();
+        plan.name = "Other".into();
+        assert!(matches!(
+            db.enqueue(plan, links, &vault, None, vec![]).unwrap(),
+            Enqueue::Queued(None)
+        ));
         assert_ne!(db.data.current_folder(), Some(path.as_path()));
         db.data.select_local(local.clone());
         assert_eq!(db.data.locals, vec![local]);
@@ -353,21 +543,28 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("data");
         let mut db = Store::open(root.clone()).unwrap();
-        db.enqueue(
-            Plan {
-                engine: "fixture".into(),
-                revision: 1,
-                name: "queued".into(),
-                folder: dir.path().into(),
-                options: Options::default(),
-                account: None,
-            },
-            vec![parse_url("https://example.org/item").unwrap()],
-            &vault,
-        )
-        .unwrap();
+        assert!(matches!(
+            db.enqueue(
+                Plan {
+                    engine: "fixture".into(),
+                    revision: 1,
+                    name: "queued".into(),
+                    folder: dir.path().into(),
+                    options: Options::default(),
+                    account: None,
+                },
+                vec![parse_url("https://example.org/item").unwrap()],
+                &vault,
+                None,
+                vec![],
+            )
+            .unwrap(),
+            Enqueue::Queued(None)
+        ));
         let mut legacy = serde_json::to_value(&db.data).unwrap();
         legacy.as_object_mut().unwrap().remove("updates");
+        legacy.as_object_mut().unwrap().remove("recent_tags");
+        legacy.as_object_mut().unwrap().remove("preview_mode");
         drop(db);
         fs::write(
             root.join("state.json"),
@@ -376,11 +573,15 @@ mod tests {
         .unwrap();
         let mut db = Store::open(root.clone()).unwrap();
         assert!(db.data.updates.automatic);
+        assert!(db.data.recent_tags.is_empty());
+        assert_eq!(db.data.preview_mode, crate::library::PreviewMode::Auto);
+        db.data.preview_mode = crate::library::PreviewMode::Width;
         db.data.updates.automatic = false;
         db.save().unwrap();
         drop(db);
         let mut db = Store::open(root).unwrap();
         assert!(!db.data.updates.automatic);
+        assert_eq!(db.data.preview_mode, crate::library::PreviewMode::Width);
         assert_eq!(db.data.remote().unwrap().sources.len(), 1);
         assert_eq!(db.data.queue.begin().unwrap().id, 1);
     }

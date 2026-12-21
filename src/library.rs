@@ -4,7 +4,18 @@ use std::{
     time::SystemTime,
 };
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreviewMode {
+    #[default]
+    Auto,
+    Fit,
+    Width,
+    Height,
+    Actual,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct Entry {
     pub path: PathBuf,
     pub size: u64,
@@ -206,17 +217,21 @@ impl Entry {
     }
     pub fn trash(&self, root: &Path, private: &Path) -> io::Result<()> {
         self.verify(root, private)?;
-        #[cfg(target_os = "macos")]
-        let result = {
-            use trash::macos::{DeleteMethod, TrashContextExtMacos};
-            let mut context = trash::TrashContext::default();
-            context.set_delete_method(DeleteMethod::NsFileManager);
-            context.delete(&self.path)
-        };
-        #[cfg(not(target_os = "macos"))]
-        let result = trash::delete(&self.path);
-        result.map_err(|_| io::Error::other("无法移至废纸篓或回收站，请检查权限和磁盘支持"))
+        trash_path(&self.path)
     }
+}
+
+pub(crate) fn trash_path(path: &Path) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    let result = {
+        use trash::macos::{DeleteMethod, TrashContextExtMacos};
+        let mut context = trash::TrashContext::default();
+        context.set_delete_method(DeleteMethod::NsFileManager);
+        context.delete(path)
+    };
+    #[cfg(not(target_os = "macos"))]
+    let result = trash::delete(path);
+    result.map_err(|_| io::Error::other("无法移至废纸篓或回收站，请检查权限和磁盘支持"))
 }
 #[cfg(test)]
 mod tests {

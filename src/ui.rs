@@ -1,14 +1,16 @@
 mod files;
+mod formats;
+mod preview;
 mod settings;
-use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use settings::Section;
 mod tasks;
 use crate::{
     library::{self, Entry, Library},
-    store::Store,
+    store::{LibraryKey, Store},
 };
 use files::{Dialog, label};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::{ContextMenuExt, PopupMenuItem};
 use gpui_kit::component::{
     ActiveTheme, Icon, Theme,
     button::{Button, ButtonVariants},
@@ -36,6 +38,7 @@ struct Palette {
     overlay: Hsla,
     hover: Hsla,
     danger: Hsla,
+    danger_icon: Hsla,
     info: Hsla,
     warning: Hsla,
 }
@@ -61,6 +64,7 @@ impl Palette {
             overlay: black().opacity(if is_dark { 0.6 } else { 0.4 }),
             hover: color(0xe8e8ec, 0x272a2d),
             danger: color(0x641723, 0xffd1d9),
+            danger_icon: color(0xce2c31, 0xff9592),
             info: color(0x113264, 0xc2e6ff),
             warning: color(0x4f3422, 0xffe7b3),
         }
@@ -100,6 +104,17 @@ struct Photo {
     preview: bool,
 }
 
+impl Photo {
+    fn new(file: &Entry, preview: bool) -> Self {
+        Self {
+            path: file.path.clone(),
+            modified: file.modified,
+            size: file.size,
+            preview,
+        }
+    }
+}
+
 impl Asset for Photo {
     type Source = Self;
     type Output = Option<Arc<RenderImage>>;
@@ -109,22 +124,30 @@ impl Asset for Photo {
 }
 
 async fn decode(source: Photo) -> Option<Arc<RenderImage>> {
-    let edge = if source.preview { 3200 } else { 512 };
+    const THUMBNAIL: u32 = 512;
+    const MAX_BYTES: u64 = 192 * 1024 * 1024;
     let mut reader = image::ImageReader::open(source.path).ok()?;
     let mut limits = image::Limits::default();
-    limits.max_alloc = Some(192 * 1024 * 1024);
+    limits.max_alloc = Some(MAX_BYTES);
     limits.max_image_width = Some(24000);
     limits.max_image_height = Some(24000);
     reader.limits(limits);
     let mut photo = reader.decode().ok()?;
-    if photo.width() > edge || photo.height() > edge {
-        photo = photo.thumbnail(edge, edge)
+    if !source.preview && photo.width().max(photo.height()) > THUMBNAIL {
+        photo = photo.thumbnail(THUMBNAIL, THUMBNAIL);
+    }
+    if u64::from(photo.width()) * u64::from(photo.height()) * 4 > MAX_BYTES {
+        return None;
     }
     let mut pixels = photo.into_rgba8();
     for pixel in pixels.pixels_mut() {
         pixel.0.swap(0, 2);
     }
-    Some(Arc::new(RenderImage::new(vec![image::Frame::new(pixels)])))
+    Some(Arc::new(if source.preview {
+        preview::tile_image(pixels)
+    } else {
+        RenderImage::new(vec![image::Frame::new(pixels)])
+    }))
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -225,7 +248,8 @@ pub struct Desktop {
     height: f32,
     inspect: bool,
     source_details: bool,
-    preview: Option<usize>,
+    preview: Option<preview::Viewer>,
+    preview_asset: Option<Photo>,
     reveal: bool,
     dialog: Option<Dialog>,
     library: Library,
@@ -280,6 +304,7 @@ impl Desktop {
             inspect: false,
             source_details: false,
             preview: None,
+            preview_asset: None,
             reveal: false,
             dialog: None,
             library: Library::default(),
@@ -369,10 +394,12 @@ impl Desktop {
     }
 
     fn refresh(&mut self, cx: &mut Cx) {
+        self.generation += 1;
         let Some(dir) = self.db.data.current_folder().map(PathBuf::from) else {
+            self.busy = false;
+            cx.notify();
             return;
         };
-        self.generation += 1;
         let generation = self.generation;
         self.busy = true;
         let private = self.db.root.clone();
@@ -407,10 +434,10 @@ impl Desktop {
         cx.notify();
     }
 
-    fn photo(&mut self, i: usize, preview: bool, window: &mut Window, cx: &mut Cx) -> AnyElement {
+    fn thumbnail(&mut self, i: usize, window: &mut Window, cx: &mut Cx) -> AnyElement {
         let file = &self.library.items[i];
         let p = Palette::get(cx);
-        let fallback = || {
+        let fallback = |file: &Entry| {
             column()
                 .size_full()
                 .items_center()
@@ -423,41 +450,38 @@ impl Desktop {
                 .into_any_element()
         };
         if file.dimensions.is_none() {
-            return fallback();
+            return fallback(file);
         }
-        let key = Photo {
-            path: file.path.clone(),
-            modified: file.modified,
-            size: file.size,
-            preview,
-        };
+        let key = Photo::new(file, false);
         if let Some(pos) = self.photos.iter().position(|k| k == &key) {
             self.photos.remove(pos);
         }
         self.photos.push_back(key.clone());
-        let old = if self.photos.len() > 160 {
-            self.photos.pop_front()
-        } else if preview && self.photos.iter().filter(|k| k.preview).count() > 2 {
-            self.photos
-                .iter()
-                .position(|k| k.preview)
-                .and_then(|i| self.photos.remove(i))
-        } else {
-            None
-        };
-        if let Some(old) = old {
-            if let Some(Some(img)) = cx.fetch_asset::<Photo>(&old) {
-                cx.drop_image(img, Some(window));
-            }
-            cx.remove_asset::<Photo>(&old);
+        if self.photos.len() > 160
+            && let Some(old) = self.photos.pop_front()
+        {
+            Self::release_photo(&old, window, cx);
         }
         match window.use_asset::<Photo>(&key, cx) {
             Some(Some(image)) => img(image)
                 .size_full()
                 .object_fit(ObjectFit::Contain)
                 .into_any_element(),
-            Some(None) => fallback(),
+            Some(None) => fallback(file),
             None => div().size_full().bg(p.tile).into_any_element(),
+        }
+    }
+
+    fn release_photo(key: &Photo, window: &mut Window, cx: &mut Cx) {
+        if let Some(Some(img)) = cx.fetch_asset::<Photo>(key) {
+            cx.drop_image(img, Some(window));
+        }
+        cx.remove_asset::<Photo>(key);
+    }
+
+    fn release_preview(&mut self, window: &mut Window, cx: &mut Cx) {
+        if let Some(key) = self.preview_asset.take() {
+            Self::release_photo(&key, window, cx);
         }
     }
 
@@ -541,6 +565,8 @@ impl Desktop {
                             .h(px(height + library::GAP))
                             .gap(px(library::GAP))
                             .children(rows[r].iter().map(|&(i, w)| {
+                                let view = cx.weak_entity();
+                                let file = s.library.items[i].clone();
                                 row()
                                     .id(("file", i))
                                     .role(Role::Button)
@@ -554,12 +580,22 @@ impl Desktop {
                                     .when(s.selection == Some(i), |el| {
                                         el.border_2().border_color(p.accent)
                                     })
-                                    .child(s.photo(i, false, win, cx))
-                                    .on_click(cx.listener(move |s, _, win, cx| {
+                                    .child(s.thumbnail(i, win, cx))
+                                    .on_click(cx.listener(move |s, event: &ClickEvent, win, cx| {
+                                        if matches!(event, ClickEvent::Mouse(m) if m.up.button == MouseButton::Left)
+                                            && event.click_count() == 2
+                                            && s.selection == Some(i)
+                                            && s.library.items[i].dimensions.is_some()
+                                        {
+                                            s.open_preview(i);
+                                        }
                                         s.selection = Some(i);
                                         win.focus(&s.focus, cx);
                                         cx.notify()
                                     }))
+                                    .context_menu(move |menu, _, cx| {
+                                        files::file_menu(menu, &view, &file, i, cx)
+                                    })
                             }))
                     })
                     .collect::<Vec<_>>()
@@ -622,6 +658,7 @@ impl Desktop {
                     .to_string_lossy()
                     .into_owned();
                 let path = path.clone();
+                let menu = files::library_menu(LibraryKey::Local(path.clone()), cx.weak_entity());
                 entry(
                     name,
                     false,
@@ -634,6 +671,7 @@ impl Desktop {
                     s.save();
                     s.reset_library(win, cx);
                 }))
+                .context_menu(menu)
             }))
             .child(
                 row()
@@ -652,14 +690,17 @@ impl Desktop {
             })
             .children(data.remotes.iter().enumerate().rev().map(|(i, r)| {
                 let id = r.id;
-                entry(r.plan.name.clone(), true, data.selected == Some(id), i).on_click(
-                    cx.listener(move |s, _, win, cx| {
+                entry(r.plan.name.clone(), true, data.selected == Some(id), i)
+                    .on_click(cx.listener(move |s, _, win, cx| {
                         s.db.data.selected = Some(id);
                         s.navigate(Screen::Library, win, cx);
                         s.save();
                         s.reset_library(win, cx);
-                    }),
-                )
+                    }))
+                    .context_menu(files::library_menu(
+                        LibraryKey::Remote(id),
+                        cx.weak_entity(),
+                    ))
             }))
             .into_any_element()
     }
@@ -729,6 +770,9 @@ impl Desktop {
 impl Render for Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Cx) -> impl IntoElement {
         let p = Palette::get(cx);
+        if self.preview.is_none() {
+            self.release_preview(window, cx);
+        }
         let width = f32::from(window.viewport_size().width);
         let side = if width < 1000. { 182. } else { 216. };
 
@@ -745,7 +789,6 @@ impl Render for Desktop {
             self.settings_sidebar(sidebar, section, cx)
         } else {
             let (symbol, tip) = settings::appearance(self.db.data.dark);
-            let view = cx.weak_entity();
             sidebar
                 .child(
                     row()
@@ -767,34 +810,7 @@ impl Render for Desktop {
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_size(px(17.))
                                 .child("Gilgamesh"),
-                        )
-                        .child(div().flex_1())
-                        .child(tool("main-menu", "ellipsis", "主菜单").dropdown_menu(
-                            move |mut menu, _, _| {
-                                for screen in [
-                                    Screen::Submit,
-                                    Screen::Settings(Section::Accounts),
-                                    Screen::Settings(Section::Appearance),
-                                ] {
-                                    let view = view.clone();
-                                    menu = menu.item(
-                                        PopupMenuItem::new(screen.entry_label()).on_click(
-                                            move |_, win, cx| {
-                                                let _ = view.update(cx, |s, cx| {
-                                                    s.navigate(screen, win, cx)
-                                                });
-                                            },
-                                        ),
-                                    )
-                                }
-                                menu.item(PopupMenuItem::new("检查更新…").on_click({
-                                    let view = view.clone();
-                                    move |_, _, cx| {
-                                        let _ = view.update(cx, |s, cx| s.check_updates(true, cx));
-                                    }
-                                }))
-                            },
-                        )),
+                        ),
                 )
                 .child(self.nav(
                     Screen::Library,
@@ -834,7 +850,7 @@ impl Render for Desktop {
         let page = match self.screen {
             Screen::Library => self.browser(width - side - 49., cx).into_any_element(),
             Screen::Downloads => self.downloads(cx),
-            Screen::Submit => self.composer(cx),
+            Screen::Submit => self.composer(window, cx),
             Screen::Settings(section) => self.settings(section, cx),
         };
         let body = column()
@@ -952,7 +968,9 @@ impl Render for Desktop {
             .text_color(p.ink)
             .child(sidebar)
             .child(body)
-            .when_some(self.preview, |v, i| v.child(self.viewer(i, window, cx)))
+            .when_some(self.preview.as_ref().map(|v| v.index), |v, i| {
+                v.child(self.viewer(i, window, cx))
+            })
             .when_some(self.dialog.as_ref(), |v, d| v.child(self.modal(d, cx)))
             .when_some(self.notice.clone(), |root, message| {
                 root.child(

@@ -19,18 +19,21 @@ const SITES: &[Site] = &[
         key: "pixiv",
         name: "Pixiv",
         hint: "Refresh Token",
+        filter_hint: "收藏数与点赞数不同，当前引擎未提供独立点赞数。动图默认下载为 ZIP。",
         cookies: false,
     },
     Site {
         key: "twitter",
         name: "X / Twitter",
         hint: "Cookie 字符串或导入 cookies.txt",
+        filter_hint: "互动数据按帖子筛选。话题标签可带 #。回复和转发时间线会强制包含对应内容。",
         cookies: true,
     },
     Site {
         key: "pawchive",
         name: "Pawchive",
         hint: "Cookie 字符串或导入 cookies.txt",
+        filter_hint: "按帖子选择主文件、附件或正文图片。历史版本和补全帖子会增加请求次数。",
         cookies: true,
     },
 ];
@@ -378,6 +381,26 @@ impl EnginePort for Gallery {
     fn site(&self, url: &Url) -> Option<&'static str> {
         site_for(url.host_str()?)
     }
+    fn account_required(&self, url: &Url) -> bool {
+        // Pixiv's app API requires a refresh token. Unlisted works use the web API.
+        if self.site(url) != Some("pixiv") {
+            return false;
+        }
+        let path = url.path().trim_start_matches('/').trim_end_matches('/');
+        let path = path.strip_prefix("en/").unwrap_or(path);
+        match path.split_once('/') {
+            Some(("users" | "u" | "artworks" | "i", rest)) => {
+                let id = rest.split('/').next().unwrap_or_default();
+                !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())
+            }
+            _ => {
+                matches!(path, "member.php" | "member_illust.php" | "novel/show.php")
+                    && url
+                        .query_pairs()
+                        .any(|(k, _)| matches!(k.as_ref(), "id" | "illust_id"))
+            }
+        }
+    }
     fn validate_limits(&self, values: &std::collections::BTreeMap<String, u32>) -> Check<()> {
         if let (Some(min), Some(max)) = (values.get("min"), values.get("max"))
             && min > max
@@ -436,6 +459,9 @@ impl EnginePort for Gallery {
     fn validate(&self, plan: &Plan, url: &Url) -> Check<()> {
         crate::library::validate_folder(&plan.folder, &self.data)
             .map_err(|_| "请选择应用数据目录之外的文件夹")?;
+        if plan.account.is_none() && self.account_required(url) {
+            return Err("请先选择 Pixiv 账号");
+        }
         if let Some(a) = &plan.account
             && (url.scheme() != "https"
                 || site_for(url.host_str().unwrap_or_default()) != Some(a.site.as_str()))
@@ -571,6 +597,41 @@ mod tests {
         assert!(cookies.starts_with("-extractor.twitter.cookies="));
     }
     #[test]
+    fn require_a_pixiv_account_only_for_known_app_api_links() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let engine = Gallery::new(root.path().into());
+        let mut p = plan(folder.path());
+        for link in [
+            "https://www.pixiv.net/en/users/1234/",
+            "https://www.pixiv.net/artworks/5678",
+            "https://www.pixiv.net/member.php?id=42",
+        ] {
+            let url = Url::parse(link).unwrap();
+            assert!(engine.account_required(&url));
+            assert_eq!(engine.validate(&p, &url), Err("请先选择 Pixiv 账号"));
+        }
+        for link in [
+            "https://www.pixiv.net/artworks/unlisted/xyz",
+            "https://example.org/users/123",
+            "https://x.com/artist",
+        ] {
+            assert!(!engine.account_required(&Url::parse(link).unwrap()));
+        }
+        p.account = Some(Account {
+            key: "p".into(),
+            site: "pixiv".into(),
+            name: "Pixiv".into(),
+            updated: 0,
+        });
+        assert!(
+            engine
+                .validate(&p, &Url::parse("https://www.pixiv.net/users/42").unwrap())
+                .is_ok()
+        );
+    }
+
+    #[test]
     fn credentials_cannot_follow_unrelated_links() {
         let data = tempfile::tempdir().unwrap();
         let engine = Gallery::new(data.path().into());
@@ -674,7 +735,11 @@ mod tests {
             result
         };
         let mut db = Store::open(engine.data.clone()).unwrap();
-        db.enqueue(p.clone(), vec![url.clone()], &Vault).unwrap();
+        assert!(matches!(
+            db.enqueue(p.clone(), vec![url.clone()], &Vault, None, vec![])
+                .unwrap(),
+            crate::store::Enqueue::Queued(None)
+        ));
         let first = execute(&mut db);
         p.options.author = None;
         assert_eq!(

@@ -1,18 +1,63 @@
+use super::formats::FormatPicker;
 use super::*;
 use crate::core::{Control, FilterField};
 use crate::{
     core::{self, Account, Options, Plan, Secrets, State},
-    store::Vault,
+    store::{Enqueue, FolderStamp, Vault},
 };
 use gpui_kit::component::{
+    Sizable,
     date_picker::{DatePicker, DatePickerState},
     input::{Textarea, TextareaState},
+    menu::{DropdownMenu, PopupMenuItem},
 };
+use std::time::Duration;
+
+fn toggle(selected: &mut Vec<&'static str>, value: &'static str) {
+    if let Some(index) = selected.iter().position(|&v| v == value) {
+        selected.remove(index);
+    } else {
+        selected.push(value);
+    }
+}
+
+fn tag_values(input: &str) -> impl Iterator<Item = &str> {
+    input
+        .split([' ', ',', '，'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn append_tag(input: &str, tag: &str) -> Option<String> {
+    if tag_values(input).any(|item| item == tag) {
+        return None;
+    }
+    let separator = if input.is_empty() || input.ends_with([' ', ',', '，']) {
+        ""
+    } else {
+        " "
+    };
+    Some(format!("{input}{separator}{tag}"))
+}
+
+// Mixed batches validate each line independently and keep all account choices available.
+fn required_site(engine: &dyn core::EnginePort, links: &str) -> Option<&'static str> {
+    let mut urls = links
+        .lines()
+        .filter_map(|line| core::parse_url(line.trim()).ok());
+    let first = urls.next()?;
+    let site = engine.site(&first)?;
+    (engine.account_required(&first)
+        && urls.all(|url| engine.site(&url) == Some(site) && engine.account_required(&url)))
+    .then_some(site)
+}
 
 enum FilterInput {
     Text(Entity<InputState>),
     Date(Entity<DatePickerState>),
     Choice(Vec<&'static str>),
+    NumberRange(Entity<InputState>, Entity<InputState>),
+    Formats(Entity<FormatPicker>),
 }
 impl FilterInput {
     fn value(&self, cx: &App) -> String {
@@ -25,6 +70,16 @@ impl FilterInput {
                 .map(|v| v.date().to_string())
                 .unwrap_or_default(),
             Self::Choice(v) => v.join(","),
+            Self::NumberRange(min, max) => {
+                let (a, b) = (min.read(cx).value(), max.read(cx).value());
+                let (a, b) = (a.trim(), b.trim());
+                if a.is_empty() && b.is_empty() {
+                    String::new()
+                } else {
+                    format!("{a}..{b}")
+                }
+            }
+            Self::Formats(picker) => picker.read(cx).value(cx),
         }
     }
 }
@@ -35,6 +90,11 @@ pub(super) struct Form {
     author: bool,
     author_url: Entity<InputState>,
     filters: Vec<FilterInput>,
+    tag_target: Option<usize>,
+    open_groups: Vec<&'static str>,
+    validation_timer: Option<Task<()>>,
+    validation_attempt: usize,
+    scroll: ScrollHandle,
     pub(super) folder: Option<PathBuf>,
     fresh: bool,
     account: Option<String>,
@@ -59,6 +119,17 @@ fn masked(win: &mut Window, cx: &mut Cx) -> Entity<InputState> {
 
 impl Form {
     pub(super) fn new(engines: &core::Engines, win: &mut Window, cx: &mut Cx) -> Self {
+        let urls = cx.new(|cx| {
+            TextareaState::new(win, cx)
+                .rows(3)
+                .placeholder("粘贴单张图片或作品的链接，可每行一条")
+        });
+        cx.subscribe(&urls, |_, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify()
+            }
+        })
+        .detach();
         let author_url = input("粘贴作者主页链接", win, cx);
         cx.subscribe(&author_url, |_, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
@@ -75,19 +146,36 @@ impl Form {
                     cx.new(|cx| DatePickerState::new(win, cx).date_format("%Y-%m-%d")),
                 ),
                 Control::Text => FilterInput::Text(input(f.hint, win, cx)),
+                Control::Tags => {
+                    let field = input(f.hint, win, cx);
+                    cx.subscribe(&field, |_, _, event: &InputEvent, cx| {
+                        if matches!(event, InputEvent::Focus | InputEvent::Change) {
+                            cx.notify();
+                        }
+                    })
+                    .detach();
+                    FilterInput::Text(field)
+                }
+                Control::NumberRange => {
+                    FilterInput::NumberRange(input("最低", win, cx), input("最高", win, cx))
+                }
+                Control::Formats(groups) => {
+                    FilterInput::Formats(cx.new(|cx| FormatPicker::new(groups, f.hint, win, cx)))
+                }
                 _ => FilterInput::Choice(vec![]),
             })
             .collect();
         Self {
-            urls: cx.new(|cx| {
-                TextareaState::new(win, cx)
-                    .rows(3)
-                    .placeholder("粘贴单张图片或作品的链接，可每行一条")
-            }),
+            urls,
             name: input("留空时根据来源自动命名", win, cx),
             author: false,
             author_url,
             filters,
+            tag_target: None,
+            open_groups: Vec::new(),
+            validation_timer: None,
+            validation_attempt: 0,
+            scroll: ScrollHandle::new(),
             folder: None,
             fresh: false,
             account: None,
@@ -98,6 +186,28 @@ impl Form {
             expanded: None,
             confirm: None,
         }
+    }
+
+    fn links(&self, cx: &App) -> SharedString {
+        if self.author {
+            self.author_url.read(cx).value()
+        } else {
+            self.urls.read(cx).value()
+        }
+    }
+
+    fn available_filters(
+        &self,
+        fields: &'static [FilterField],
+        site: Option<&'static str>,
+    ) -> impl Iterator<Item = (usize, &'static FilterField)> + '_ {
+        fields.iter().enumerate().filter(move |(_, f)| {
+            f.available(site, |parent, any| {
+                fields.iter().zip(&self.filters).any(|(field, input)| {
+                    field.key == parent && matches!(input, FilterInput::Choice(v) if v.iter().any(|k| any.contains(k)))
+                })
+            })
+        })
     }
 }
 fn status(state: State) -> &'static str {
@@ -114,6 +224,7 @@ fn status(state: State) -> &'static str {
 impl Desktop {
     pub(super) fn navigate(&mut self, screen: Screen, win: &mut Window, cx: &mut Cx) {
         self.notice = None;
+        self.form.validation_timer = None;
         self.form.confirm = None;
         let origin = if matches!(self.screen, Screen::Settings(_)) {
             self.settings_back
@@ -148,18 +259,81 @@ impl Desktop {
         let url = core::parse_url(self.form.author_url.read(cx).value().trim()).ok()?;
         self.engines.get(id).ok()?.site(&url)
     }
-    fn submit(&mut self, win: &mut Window, cx: &mut Cx) -> core::Check<()> {
+    fn required_account(&self, cx: &App) -> (Option<&'static str>, Option<&Account>) {
+        let site = self
+            .engines
+            .default_engine()
+            .and_then(|d| self.engines.get(d.id).ok())
+            .and_then(|engine| required_site(engine.as_ref(), &self.form.links(cx)));
+        let choice = self.db.data.accounts.iter().find(|a| {
+            Some(&a.key) == self.form.account.as_ref() && site.is_none_or(|key| a.site == key)
+        });
+        (site, choice)
+    }
+    pub(super) fn edit_download_name(
+        &mut self,
+        path: &std::path::Path,
+        win: &mut Window,
+        cx: &mut Cx,
+    ) {
+        let name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        self.form
+            .name
+            .update(cx, |field, cx| field.set_value(name, win, cx));
+        self.form.scroll.set_offset(Point::default());
+        win.focus(&self.form.name.focus_handle(cx), cx);
+        cx.notify();
+    }
+    pub(super) fn join_queue(
+        &mut self,
+        replace: Option<&FolderStamp>,
+        win: &mut Window,
+        cx: &mut Cx,
+    ) {
+        if let Err(e) = self.submit(replace, win, cx) {
+            let missing_url = self.form.links(cx).trim().is_empty();
+            let missing_account = matches!(self.required_account(cx), (Some(_), None));
+            if missing_url
+                || missing_account
+                || (self.form.folder.is_none() && self.db.data.parent().is_none())
+            {
+                self.form.scroll.set_offset(Point::default());
+                if missing_url {
+                    self.focus_url(win, cx);
+                }
+            }
+            self.show_validation_error(e, cx);
+        }
+    }
+    fn submit(
+        &mut self,
+        replace: Option<&FolderStamp>,
+        win: &mut Window,
+        cx: &mut Cx,
+    ) -> core::Check<()> {
         let d = self.engines.default_engine().ok_or("未找到下载引擎")?;
         let site = self.author_site(d.id, cx);
+        let mut tags = Vec::new();
         let options = Options {
             fresh: self.form.fresh,
             numbers: self.db.data.numbers(d.id),
             author: self.form.author.then(|| {
-                d.filters
-                    .iter()
-                    .zip(&self.form.filters)
-                    .filter(|(f, _)| f.site.is_none() || f.site == site)
-                    .map(|(f, v)| (f.key.to_owned(), v.value(cx)))
+                self.form
+                    .available_filters(d.filters, site)
+                    .map(|(i, f)| {
+                        let mut value = self.form.filters[i].value(cx);
+                        if f.control == Control::Tags {
+                            // Keep saved plans comma-separated so older multi-word tags still replay unchanged.
+                            let parts: Vec<_> = tag_values(&value).collect();
+                            tags.extend(parts.iter().map(|s| (*s).to_owned()));
+                            value = parts.join(",");
+                        }
+                        (f.key.to_owned(), value)
+                    })
                     .filter(|(_, v)| !v.is_empty())
                     .collect()
             }),
@@ -192,21 +366,29 @@ impl Desktop {
             options,
             account,
         };
-        let links = if self.form.author {
-            self.form.author_url.read(cx).value()
-        } else {
-            self.form.urls.read(cx).value()
-        };
+        let links = self.form.links(cx);
         let engine = self.engines.get(d.id)?;
         let (urls, notice) = core::parse_links(&links, |url| {
             engine.prepare_source(url, self.form.author)?;
             self.engines.check(&plan, url)
         })?;
-        self.db.enqueue(plan, urls, &Vault)?;
+        let warning = match self.db.enqueue(plan, urls, &Vault, replace, tags)? {
+            Enqueue::Queued(warning) => warning,
+            Enqueue::Conflict(target) => {
+                self.dialog = Some(Dialog::Conflict {
+                    target,
+                    checked: false,
+                });
+                self.notice = None;
+                win.focus(&self.focus, cx);
+                cx.notify();
+                return Ok(());
+            }
+        };
         self.reset_library(win, cx);
         self.form = Form::new(&self.engines, win, cx);
         self.navigate(Screen::Downloads, win, cx);
-        self.notice = notice;
+        self.notice = warning.map(String::from).or(notice);
         self.advance(cx);
         Ok(())
     }
@@ -317,6 +499,25 @@ impl Desktop {
         cx.notify()
     }
 
+    fn show_validation_error(&mut self, message: &'static str, cx: &mut Cx) {
+        self.form.validation_attempt += 1;
+        self.notice = Some(message.into());
+        // Replacing the task restarts the timer even for the same error.
+        self.form.validation_timer = Some(cx.spawn(async move |view, cx| {
+            let seconds = if message.chars().count() <= 16 { 2 } else { 4 };
+            cx.background_executor()
+                .timer(Duration::from_secs(seconds))
+                .await;
+            let _ = view.update(cx, |s, cx| {
+                if s.notice.as_deref() == Some(message) {
+                    s.notice = None;
+                    cx.notify();
+                }
+            });
+        }));
+        cx.notify()
+    }
+
     pub(super) fn submit_actions(&self, cx: &mut Cx) -> Div {
         row()
             .gap_2()
@@ -334,12 +535,7 @@ impl Desktop {
                         .label("加入队列"),
                     cx,
                 )
-                .on_click(cx.listener(|s, _, win, cx| {
-                    if let Err(e) = s.submit(win, cx) {
-                        s.notice = Some(e.into());
-                        cx.notify()
-                    }
-                })),
+                .on_click(cx.listener(|s, _, win, cx| s.join_queue(None, win, cx))),
             )
     }
     pub(super) fn criteria(&self, plan: &Plan) -> Vec<String> {
@@ -356,6 +552,14 @@ impl Desktop {
             .filter_map(|f| {
                 let value = fields.get(f.key)?;
                 let display = match f.control {
+                    Control::NumberRange => match value.split_once("..") {
+                        Some(("", hi)) => format!("≤ {hi}"),
+                        Some((lo, "")) => format!("≥ {lo}"),
+                        Some((lo, hi)) => format!("{lo} – {hi}"),
+                        None => value.clone(),
+                    },
+                    Control::Formats(_) => value.replace([',', '，'], "、").to_ascii_uppercase(),
+                    Control::Tags => value.replace([',', '，'], "、"),
                     Control::Choices(items) | Control::Multiple(items) => value
                         .split(',')
                         .map(|k| items.iter().find(|i| i.0 == k).map_or(k, |i| i.1))
@@ -367,10 +571,73 @@ impl Desktop {
             })
             .collect()
     }
+    fn recent_tags(&self, field: &Entity<InputState>, target: &'static str, cx: &mut Cx) -> Div {
+        let p = Palette::get(cx);
+        let text = field.read(cx).value();
+        let tags = self
+            .db
+            .data
+            .recent_tags
+            .iter()
+            .enumerate()
+            .map(|(index, tag)| {
+                let selected = tag_values(&text).any(|v| v == tag);
+                let field = field.clone();
+                let tag = tag.clone();
+                Button::new(("recent-tag", index))
+                    .label(tag.clone())
+                    .tooltip(format!("填入{target} · {tag}"))
+                    .accessibility_label(format!("{target} · {tag}"))
+                    .small()
+                    .compact()
+                    .max_w(px(188.))
+                    .when(selected, |b| b.icon(icon("check")).primary())
+                    .on_click(cx.listener(move |_, _, win, cx| {
+                        let text = field.read(cx).value();
+                        if let Some(value) = append_tag(&text, &tag) {
+                            field.update(cx, |input, cx| input.replace_all(value, win, cx));
+                        }
+                        win.focus(&field.focus_handle(cx), cx);
+                        cx.notify();
+                    }))
+            });
+        row()
+            .gap_2()
+            .flex_shrink_0()
+            .items_start()
+            .child(label("最近使用", p).w(px(92.)).pt_1().flex_shrink_0())
+            .child(
+                row()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1()
+                    .flex_wrap()
+                    .child(label(format!("填入{target}"), p).mr_1())
+                    .children(tags),
+            )
+    }
+
     fn filter_control(&self, index: usize, f: &'static FilterField, cx: &mut Cx) -> AnyElement {
         let p = Palette::get(cx);
         match &self.form.filters[index] {
             FilterInput::Text(e) => Input::new(e).aria_label(f.label).into_any_element(),
+            FilterInput::NumberRange(min, max) => {
+                let bound = |state: &Entity<InputState>, name: &str| {
+                    div().flex_1().min_w_0().child(
+                        Input::new(state)
+                            .aria_label(format!("{}{}，{}", f.label, name, f.hint))
+                            .cleanable(true),
+                    )
+                };
+                row()
+                    .gap_2()
+                    .child(bound(min, "下限"))
+                    .child(label("至", p))
+                    .child(bound(max, "上限"))
+                    .when(!f.hint.is_empty(), |v| v.child(label(f.hint, p)))
+                    .into_any_element()
+            }
+            FilterInput::Formats(picker) => picker.clone().into_any_element(),
             FilterInput::Date(e) => DatePicker::new(e)
                 .placeholder(f.hint)
                 .cleanable(true)
@@ -402,12 +669,10 @@ impl Desktop {
                             .on_click(cx.listener(move |s, _, _, cx| {
                                 if let FilterInput::Choice(current) = &mut s.form.filters[index] {
                                     if !many {
-                                        current.clear()
+                                        current.clear();
                                     }
-                                    if selected {
-                                        current.retain(|v| *v != value)
-                                    } else {
-                                        current.push(value)
+                                    if many || !selected {
+                                        toggle(current, value);
                                     }
                                 }
                                 cx.notify()
@@ -422,13 +687,15 @@ impl Desktop {
             }
         }
     }
-    pub(super) fn composer(&self, cx: &mut Cx) -> AnyElement {
+    pub(super) fn composer(&mut self, window: &Window, cx: &mut Cx) -> AnyElement {
         let p = Palette::get(cx);
         let Some(d) = self.engines.default_engine() else {
             return div().child("引擎不可用").into_any_element();
         };
         let site = self.author_site(d.id, cx);
         let author = self.form.author;
+        let source = d.sites.iter().find(|s| author && Some(s.key) == site);
+        let (required_site, selected_account) = self.required_account(cx);
         let path = self
             .form
             .folder
@@ -438,21 +705,49 @@ impl Desktop {
                 v.to_string_lossy().into_owned()
             });
         let list = &self.db.data.accounts;
-        let selected = self
-            .form
-            .account
-            .as_ref()
-            .and_then(|id| list.iter().find(|a| &a.key == id))
-            .map_or("不使用账号".into(), |a| {
-                format!("{} · {}", a.site, a.name)
-            });
-        let accounts = std::iter::once((None, "不使用账号".to_owned()))
+        let account_label = |a: &Account| format!("{} · {}", a.site, a.name);
+        let empty = if required_site.is_some() {
+            "请选择站点账号"
+        } else {
+            "不使用账号"
+        };
+        let selected = selected_account.map_or_else(|| empty.to_owned(), account_label);
+        let accounts = required_site
+            .is_none()
+            .then(|| (None, "不使用账号".to_owned()))
+            .into_iter()
             .chain(
                 list.iter()
-                    .map(|a| (Some(a.key.clone()), format!("{} · {}", a.site, a.name))),
+                    .filter(|a| required_site.is_none_or(|key| a.site == key))
+                    .map(|a| (Some(a.key.clone()), account_label(a))),
             )
             .collect::<Vec<_>>();
         let view = cx.weak_entity();
+        let required = |name: &'static str, missing: bool| {
+            let title = row()
+                .gap_1()
+                .font_weight(FontWeight::MEDIUM)
+                .child(name)
+                .child(
+                    div()
+                        .text_color(p.danger_icon)
+                        .font_weight(FontWeight::BOLD)
+                        .child("*"),
+                );
+            if self.form.validation_attempt == 0 || !missing {
+                return title.into_any_element();
+            }
+            title
+                .relative()
+                .text_color(p.danger_icon)
+                .child(glyph("circle-alert", 14.))
+                .with_animation(
+                    (name, self.form.validation_attempt),
+                    Animation::new(Duration::from_millis(360)),
+                    |v, t| v.left(px((t * std::f32::consts::TAU * 3.).sin() * (1. - t) * 6.)),
+                )
+                .into_any_element()
+        };
         let field = |name: &'static str| {
             div()
                 .w(px(92.))
@@ -469,6 +764,7 @@ impl Desktop {
                     .when(author != value, |b| b.ghost())
                     .on_click(cx.listener(move |s, _, win, cx| {
                         s.form.author = value;
+                        s.form.validation_attempt = 0;
                         s.notice = None;
                         s.focus_url(win, cx);
                         cx.notify()
@@ -476,6 +772,7 @@ impl Desktop {
             };
         let mut body = column()
             .id("compose")
+            .track_scroll(&self.form.scroll)
             .overflow_y_scroll()
             .flex_1()
             .min_h_0()
@@ -496,10 +793,7 @@ impl Desktop {
                             .child(mode(true, "author", "作者主页", "user-round", cx)),
                     )
                     .child(label(
-                        d.sites
-                            .iter()
-                            .find(|s| author && Some(s.key) == site)
-                            .map_or(d.id, |s| s.name),
+                        format!("{}   ·   * 必填", source.map_or(d.id, |s| s.name)),
                         p,
                     )),
             )
@@ -507,16 +801,19 @@ impl Desktop {
                 column()
                     .gap_2()
                     .flex_shrink_0()
-                    .child(if author {
-                        "作者链接"
-                    } else {
-                        "图片或作品链接"
-                    })
+                    .child(required(
+                        if author {
+                            "作者链接"
+                        } else {
+                            "图片或作品链接"
+                        },
+                        self.form.links(cx).trim().is_empty(),
+                    ))
                     .when(author, |v| {
-                        v.child(Input::new(&self.form.author_url).aria_label("作者链接"))
+                        v.child(Input::new(&self.form.author_url).aria_label("作者链接，必填"))
                     })
                     .when(!author, |v| {
-                        v.child(Textarea::new(&self.form.urls).aria_label("下载链接"))
+                        v.child(Textarea::new(&self.form.urls).aria_label("图片或作品链接，必填"))
                     }),
             )
             .child(
@@ -534,11 +831,15 @@ impl Desktop {
                 row()
                     .gap_2()
                     .flex_shrink_0()
-                    .child(field("保存到"))
+                    .child(div().w(px(92.)).flex_shrink_0().child(required(
+                        "保存到",
+                        self.form.folder.is_none() && self.db.data.parent().is_none(),
+                    )))
                     .child(div().flex_1().truncate().child(path))
                     .child(
                         Button::new("choose-parent")
                             .label("选择目录")
+                            .tooltip("保存位置必填")
                             .icon(icon("folder-open"))
                             .on_click(cx.listener(|s, _, win, cx| s.choose(true, win, cx))),
                     ),
@@ -547,26 +848,38 @@ impl Desktop {
                 row()
                     .gap_2()
                     .flex_shrink_0()
-                    .child(field("站点账号"))
-                    .child(
-                        Button::new("account")
-                            .label(selected)
-                            .icon(icon("chevron-down"))
-                            .dropdown_menu(move |mut menu, _, _| {
-                                for (id, title) in accounts.clone() {
-                                    let view = view.clone();
-                                    menu = menu.item(PopupMenuItem::new(title).on_click(
-                                        move |_, _, cx| {
-                                            let _ = view.update(cx, |s, cx| {
-                                                s.form.account = id.clone();
-                                                cx.notify()
-                                            });
-                                        },
-                                    ))
-                                }
-                                menu
-                            }),
-                    )
+                    .child(if required_site.is_some() {
+                        div()
+                            .w(px(92.))
+                            .flex_shrink_0()
+                            .child(required("站点账号", selected_account.is_none()))
+                    } else {
+                        field("站点账号")
+                    })
+                    .when(accounts.is_empty(), |v| {
+                        v.child(label("请先添加对应站点的账号", p))
+                    })
+                    .when(!accounts.is_empty(), |v| {
+                        v.child(
+                            Button::new("account")
+                                .label(selected)
+                                .icon(icon("chevron-down"))
+                                .dropdown_menu(move |mut menu, _, _| {
+                                    for (id, title) in accounts.clone() {
+                                        let view = view.clone();
+                                        menu = menu.item(PopupMenuItem::new(title).on_click(
+                                            move |_, _, cx| {
+                                                let _ = view.update(cx, |s, cx| {
+                                                    s.form.account = id.clone();
+                                                    cx.notify()
+                                                });
+                                            },
+                                        ))
+                                    }
+                                    menu
+                                }),
+                        )
+                    })
                     .child(
                         Button::new("manage-accounts")
                             .ghost()
@@ -609,7 +922,7 @@ impl Desktop {
             )
             .child(
                 label(
-                    "每次提交会在所选目录下新建独立文件夹。同步时沿用来源、账号和筛选条件。",
+                    "远端库名称也是新建的文件夹名称。遇到重名时，可改名或确认覆盖。",
                     p,
                 )
                 .flex_shrink_0(),
@@ -623,10 +936,8 @@ impl Desktop {
                     .border_color(p.line)
                     .pt_4()
                     .child(div().font_weight(FontWeight::SEMIBOLD).child("作品筛选"))
-                    .child(label(
-                        "日期包含起止当天（UTC）。条件留空即不限，实际筛选取决于站点提供的元数据。",
-                        p,
-                    )),
+                    .child(label("日期包含起止当天（UTC）。数值上下限可单独填写，缺少所选数值的作品会被跳过。", p))
+                    .child(label(source.map_or("填写作者主页后会显示可用的站点选项。其他站点可使用通用条件。", |s| s.filter_hint), p)),
             );
             let mut dates = row().gap_2().flex_shrink_0().child(field("发布日期"));
             for (i, f) in d
@@ -643,19 +954,80 @@ impl Desktop {
                 )
             }
             body = body.child(dates);
-            for (i, f) in
-                d.filters.iter().enumerate().filter(|(_, f)| {
-                    f.control != Control::Date && (f.site.is_none() || f.site == site)
-                })
-            {
-                body = body.child(
-                    row().gap_2().flex_shrink_0().child(field(f.label)).child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(self.filter_control(i, f, cx)),
-                    ),
-                );
+            let available = self
+                .form
+                .available_filters(d.filters, site)
+                .filter(|(_, f)| f.control != Control::Date)
+                .collect::<Vec<_>>();
+            for group in available.chunk_by(|(_, a), (_, b)| a.group == b.group) {
+                let name = group[0].1.group;
+                if !name.is_empty() {
+                    let open = self.form.open_groups.contains(&name);
+                    let count = group
+                        .iter()
+                        .filter(|(i, _)| !self.form.filters[*i].value(cx).is_empty())
+                        .count();
+                    body = body.child(
+                        row()
+                            .flex_shrink_0()
+                            .gap_2()
+                            .border_t_1()
+                            .border_color(p.line)
+                            .pt_2()
+                            .child(
+                                Button::new(name)
+                                    .ghost()
+                                    .label(name)
+                                    .icon(icon(if open {
+                                        "chevron-down"
+                                    } else {
+                                        "chevron-right"
+                                    }))
+                                    .on_click(cx.listener(move |s, _, _, cx| {
+                                        toggle(&mut s.form.open_groups, name);
+                                        cx.notify()
+                                    })),
+                            )
+                            .when(!open && count > 0, |v| {
+                                v.child(label(format!("已设置 {count} 项"), p))
+                            }),
+                    );
+                    if !open {
+                        continue;
+                    }
+                }
+                let last_tags = group
+                    .iter()
+                    .rfind(|(_, f)| f.control == Control::Tags)
+                    .map(|(i, _)| *i);
+                let mut target = None;
+                for &(i, f) in group {
+                    if f.control == Control::Tags
+                        && let FilterInput::Text(input) = &self.form.filters[i]
+                    {
+                        // Keep the last input as the destination while a suggestion has focus.
+                        if input.focus_handle(cx).is_focused(window) {
+                            self.form.tag_target = Some(i);
+                        }
+                        if target.is_none() || self.form.tag_target == Some(i) {
+                            target = Some((input, f.label));
+                        }
+                    }
+                    body = body.child(
+                        row().gap_2().flex_shrink_0().child(field(f.label)).child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(self.filter_control(i, f, cx)),
+                        ),
+                    );
+                    if last_tags == Some(i)
+                        && !self.db.data.recent_tags.is_empty()
+                        && let Some((input, label)) = target
+                    {
+                        body = body.child(self.recent_tags(input, label, cx));
+                    }
+                }
             }
         }
         body.into_any_element()
@@ -1203,5 +1575,25 @@ impl Desktop {
                 )
         }))
         .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tag_tests {
+    use super::{append_tag, tag_values};
+
+    #[test]
+    fn tag_separators_can_be_mixed_without_empty_values() {
+        let tags = tag_values("  #夜 景,,blue， sky  ，").collect::<Vec<_>>();
+        assert_eq!(tags, ["#夜", "景", "blue", "sky"]);
+        assert!(tag_values(" ,， ").next().is_none());
+    }
+
+    #[test]
+    fn selecting_a_recent_tag_preserves_input_and_avoids_duplicate_tokens() {
+        assert_eq!(append_tag("", "海").as_deref(), Some("海"));
+        assert_eq!(append_tag("山，", "海").as_deref(), Some("山，海"));
+        assert_eq!(append_tag("海边,山", "海").as_deref(), Some("海边,山 海"));
+        assert_eq!(append_tag("海边,山 海", "海"), None);
     }
 }
