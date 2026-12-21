@@ -3,8 +3,9 @@
 | 入口 | 用途 | 运行目录与参数 | 输出和影响 |
 | --- | --- | --- | --- |
 | [check.sh](check.sh) | 依次执行 Rust 格式检查、Clippy、测试和构建 | 根目录执行 `sh scripts/check.sh`；脚本自行切换到项目根目录，无参数 | 失败时立即退出；构建和测试写入 `target/`；不修改源码格式 |
+| [run.sh](run.sh) / [dev.py](dev.py) | 增量构建并启动开发版 | `./scripts/run.sh`，Windows PowerShell 用 `py -3 scripts/dev.py` | 更新 `target/desktop/` 内的应用。加 `--build-only` 只构建，`--path` 只打印路径。 |
 
-macOS 和 Windows 的 [CI](../.github/workflows/ci.yml) 都运行此脚本。使用 rustup 安装[项目工具链](../rust-toolchain.toml)指定的 Rust stable、rustfmt 和 Clippy。首次构建可能需要下载依赖。如果 [Cargo.lock](../Cargo.lock) 缺失或与 [Cargo.toml](../Cargo.toml) 不一致，`--locked` 会让检查失败。
+macOS 和 Windows 的 [CI](../.github/workflows/ci.yml) 都运行 `check.sh`。使用 rustup 安装[项目工具链](../rust-toolchain.toml)指定的 Rust stable、rustfmt 和 Clippy。首次构建可能需要下载依赖。如果 [Cargo.lock](../Cargo.lock) 缺失或与 [Cargo.toml](../Cargo.toml) 不一致，`--locked` 会让检查失败。
 
 Windows 本地可使用 Git Bash 运行脚本，也可在项目根目录用 PowerShell 依次执行以下命令。
 
@@ -17,9 +18,25 @@ cargo build --workspace --all-targets --all-features --locked
 
 以上检查只覆盖 Rust 工程。下方的打包流程会额外验证内置下载引擎。
 
-## 本机打包与验收
+## 本地开发
 
-要求 macOS Apple Silicon 或 Windows x64，使用对应本机架构的 Rust、Python 3.11–3.14 及编译工具。Windows 需要 MSVC 和 Windows SDK，macOS 使用 Xcode 命令行工具。仓库根目录下新建专用虚拟环境，已有其他用途的环境请另选目录。
+需要 Rust stable、Python 3.11–3.14 及本机编译工具。macOS 使用 Xcode 命令行工具，Windows 使用 MSVC 和 Windows SDK。macOS 及 Windows Git Bash 可在项目根目录执行以下命令。
+
+```sh
+./scripts/run.sh
+./scripts/run.sh --build-only
+./scripts/run.sh --path
+```
+
+每次启动前运行 Cargo 的 dev 构建。首次构建或[引擎依赖清单](requirements-build.txt)改变时，脚本在临时虚拟环境中安装依赖并用 PyInstaller 生成 gallery-dl。只改 Rust 时复用已有引擎，构建产物没变则直接启动。开发版不加载 Sparkle 或 WinSparkle。
+
+macOS 应用位于 `target/desktop/Gilgamesh.app`，Windows 可执行文件位于 `target/desktop/Gilgamesh/Gilgamesh.exe`。先退出运行中的旧实例，再启动新版本。编译或组装失败会保留上一份应用，并停止启动。开发版和发行版默认使用相同的应用数据目录，可通过 `GILGAMESH_DATA_DIR` 指定独立的绝对路径。
+
+运行 `python3 scripts/test_dev.py` 可离线验证开发版复用和构建失败时的行为，Windows 用 `py -3 scripts/test_dev.py`。
+
+## 本机发行打包与验收
+
+支持 macOS Apple Silicon 和 Windows x64。发行构建需在仓库根目录新建专用虚拟环境，已有其他用途的环境请另选目录。
 
 ```sh
 python3 -m venv .venv
@@ -35,7 +52,7 @@ py -3 -m venv .venv
 .venv\Scripts\python.exe scripts/package.py
 ```
 
-脚本编译 release，按原版 `gallery_dl/__main__.py` 打包 onedir 引擎，收集源码和许可，并在每次新建的 `target/desktop-*/` 内生成分发目录和 ZIP。macOS 生成临时签名的 `Gilgamesh.app`，引擎在 `Contents/Resources/engine`。Windows 使用 `Gilgamesh.exe` 同级的 `engine`。保留整个目录。当前不进行公证、正式签名、上传或发布。手动触发 CI 时两个平台都执行此过程。
+脚本编译 release，按原版 `gallery_dl/__main__.py` 打包 onedir 引擎，收集源码和许可。验证通过后将带版本号的 ZIP 写入 `dist/`，同版本同平台的文件会被替换。临时打包目录自动清理。macOS 生成临时签名的 `Gilgamesh.app`，引擎在 `Contents/Resources/engine`。Windows 使用 `Gilgamesh.exe` 同级的 `engine`。解压后保留整个目录。此步骤不进行公证、正式签名、上传或发布。手动触发 CI 时两个平台都执行此过程。
 
 原版 CLI 冒烟测试只监听 127.0.0.1，使用独立临时目录和归档，核对下载、移走文件后跳过、另存副本及停止。可指定绝对路径 `GILGAMESH_GALLERY_DL` 后单独执行 `cargo test --locked loopback_download -- --ignored`。另有可选的 `cargo test --locked native_trash_disposable_fixture -- --ignored`，会将一个临时文件移入系统废纸篓或回收站，不清空回收站。
 
@@ -46,11 +63,11 @@ py -3 -m venv .venv
 默认的 `scripts/package.py` 继续生成手动升级的本机 ZIP。发行构建使用同一虚拟环境，增加 `--updates`，从 `Cargo.toml` 读取正式三段版本号。macOS 使用系统 tar、Xcode 命令行工具和 hdiutil，Windows 需要 NSIS 3 和 MSVC。SDK 来自上游固定版本的 GitHub Release，使用前验证 SHA-256。离线构建可把 `GILGAMESH_UPDATE_ARCHIVE` 指向原版 Sparkle tar.xz 或 WinSparkle ZIP。
 
 ```sh
-python scripts/package.py --updates --output dist
+python scripts/package.py --updates --output dist/updates
 python scripts/test_updates.py
 ```
 
-在激活的虚拟环境执行，`dist` 应为新目录。构建只需公开的 `GILGAMESH_UPDATE_PUBLIC_KEY`。macOS 生成含 Sparkle 的 DMG，Windows 生成 WinSparkle 安装版和无 DLL 的便携 ZIP。安装版位于当前用户的 Programs 目录，升级和卸载保留外部的数据库、图库、凭据与归档。已有手动版需先手动安装一次。开发版直接打开 GitHub Releases，不读取签名密钥。
+在激活的虚拟环境执行。省略 `--output` 时安装包直接写入 `dist/`。指定 `--output` 时需要一个尚不存在的目录，脚本会同时写入签名所需的构建清单。构建只需公开的 `GILGAMESH_UPDATE_PUBLIC_KEY`。macOS 生成含 Sparkle 的 DMG，Windows 生成 WinSparkle 安装版和无 DLL 的便携 ZIP。安装版位于当前用户的 Programs 目录，升级和卸载保留外部的数据库、图库、凭据与归档。已有手动版需先手动安装一次。开发版直接打开 GitHub Releases，不读取签名密钥。
 
 ### 签名及发布
 

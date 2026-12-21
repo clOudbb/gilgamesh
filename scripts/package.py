@@ -26,6 +26,48 @@ def run(*args, **opts):
     subprocess.run(args, cwd=ROOT, check=True, **opts)
 
 
+def check_platform():
+    if not ((MAC and platform.machine() == "arm64") or
+            (sys.platform == "win32" and platform.machine().lower() in ("amd64", "x86_64"))):
+        raise SystemExit("Build on macOS Apple Silicon or Windows x64.")
+
+
+def build_binary(env, *, release):
+    # Let Cargo select the executable, including when CARGO_TARGET_DIR is set.
+    command = ["cargo", "build", "--locked", "--bin", "gilgamesh", "--message-format=json-render-diagnostics"]
+    if release:
+        command.append("--release")
+    result = subprocess.run(
+        command,
+        cwd=ROOT, env=env, stdout=subprocess.PIPE, encoding="utf-8", check=True,
+    )
+    for line in result.stdout.splitlines():
+        event = json.loads(line)
+        if (event["reason"] == "compiler-artifact" and event["target"]["name"] == "gilgamesh"
+                and event["executable"]):
+            return Path(event["executable"])
+    raise SystemExit("Cargo did not report a Gilgamesh executable.")
+
+
+def freeze_engine(destination, python=sys.executable):
+    # The development build may use a temporary isolated Python environment.
+    entry = subprocess.check_output(
+        [python, "-I", "-X", "utf8", "-c", "import gallery_dl; print(gallery_dl.__file__)"], encoding="utf-8",
+    ).strip()
+    with tempfile.TemporaryDirectory(prefix="freeze-") as scratch:
+        run(python, "-m", "PyInstaller", "--onedir", "--noupx",
+            "--name", "gallery-dl", "--collect-all", "gallery_dl", "--hidden-import", "sqlite3",
+            "--distpath", scratch + "/dist", "--workpath", scratch + "/work",
+            "--specpath", scratch, str(Path(entry).with_name("__main__.py")),
+            env=dict(os.environ, PYINSTALLER_CONFIG_DIR=scratch))
+        shutil.copytree(Path(scratch) / "dist/gallery-dl", destination, symlinks=True)
+
+
+def sign_mac_app(package):
+    run("codesign", "--force", "--sign", "-", str(package))
+    run("codesign", "--verify", "--strict", str(package))
+
+
 def notices(dest, gallery):
     dest.mkdir(parents=True)
     shutil.copy2(ROOT / "scripts/LICENSE-Radix-Colors", dest)
@@ -73,14 +115,16 @@ def main():
     args = parser.parse_args()
     if args.output and not args.updates:
         parser.error("--output requires --updates")
-    if not ((MAC and platform.machine() == "arm64") or
-            (sys.platform == "win32" and platform.machine().lower() in ("amd64", "x86_64"))):
-        raise SystemExit("Build on macOS Apple Silicon or Windows x64.")
+    check_platform()
     if sys.prefix == sys.base_prefix or metadata.version("gallery_dl") != VERSION:
         raise SystemExit("Use the isolated build environment in scripts/README.md.")
     target = ROOT / "target"
     target.mkdir(exist_ok=True)
-    output = Path(tempfile.mkdtemp(prefix="desktop-", dir=target))
+    with tempfile.TemporaryDirectory(prefix="package-", dir=target) as scratch:
+        build_release(args, Path(scratch))
+
+
+def build_release(args, output):
     build_env = os.environ.copy()
     build_env.pop("GILGAMESH_UPDATE_SDK", None)
     key = updates.public_key() if args.updates else None
@@ -90,33 +134,26 @@ def main():
         updates.smoke_sparkle(output, sdk, key)
         run(sys.executable, "scripts/test_updates.py",
             env=dict(build_env, SPARKLE_SIGN_TOOL=str(sdk / "bin/sign_update")))
-    run("cargo", "build", "--locked", "--release", env=build_env)
+    source = build_binary(build_env, release=True)
     gallery = Path(metadata.distribution("gallery_dl").locate_file("gallery_dl"))
     suffix = "" if MAC else ".exe"
     package = output / ("Gilgamesh.app" if MAC else "Gilgamesh")
     binary = package / "Contents/MacOS" if MAC else package
     resources = package / "Contents/Resources" if MAC else package
     binary.mkdir(parents=True)
-    shutil.copy2(target / "release" / ("gilgamesh" + suffix), binary / ("Gilgamesh" + suffix))
+    shutil.copy2(source, binary / ("Gilgamesh" + suffix))
     if MAC:
         with (package / "Contents/Info.plist").open("wb") as fp:
             plistlib.dump(updates.mac_info(key), fp)
         if sdk:
             shutil.copytree(sdk / "Sparkle.framework", package / "Contents/Frameworks/Sparkle.framework",
                             symlinks=True)
-    with tempfile.TemporaryDirectory(prefix="freeze-") as scratch:
-        run(sys.executable, "-m", "PyInstaller", "--onedir", "--noupx",
-            "--name", "gallery-dl", "--collect-all", "gallery_dl", "--hidden-import", "sqlite3",
-            "--distpath", scratch + "/dist", "--workpath", scratch + "/work",
-            "--specpath", scratch, str(gallery / "__main__.py"),
-            env=dict(os.environ, PYINSTALLER_CONFIG_DIR=scratch))
-        shutil.copytree(Path(scratch) / "dist/gallery-dl", resources / "engine", symlinks=True)
+    freeze_engine(resources / "engine")
     notices(resources / "Notices", gallery)
     if MAC:
         if sdk:
             shutil.copy2(sdk / "LICENSE", resources / "Notices/LICENSE-Sparkle")
-        run("codesign", "--force", "--sign", "-", str(package))
-        run("codesign", "--verify", "--strict", str(package))
+        sign_mac_app(package)
         if sdk:
             run("codesign", "--verify", "--deep", "--strict", str(package))
     cli = resources / "engine" / ("gallery-dl" + suffix)
@@ -138,9 +175,11 @@ def main():
         run("hdiutil", "verify", str(dmg))
         assets.append(dmg)
     elif MAC:
-        run("ditto", "-c", "-k", "--keepParent", str(package), str(output / "Gilgamesh-macOS-arm64.zip"))
+        archive = output / f"Gilgamesh-{updates.VERSION}-macOS-arm64.zip"
+        run("ditto", "-c", "-k", "--keepParent", str(package), str(archive))
+        assets.append(archive)
     else:
-        portable = output / (updates.PORTABLE if sdk else "Gilgamesh-Windows-x64.zip")
+        portable = output / (updates.PORTABLE if sdk else f"Gilgamesh-{updates.VERSION}-Windows-x64.zip")
         shutil.make_archive(str(portable.with_suffix("")), "zip", output, package.name)
         assets.append(portable)
         if sdk:
@@ -148,18 +187,24 @@ def main():
             env = dict(build_env, GILGAMESH_UPDATE_SDK=str(sdk), GILGAMESH_UPDATE_PUBLIC_KEY=key)
             env["PATH"] = str(sdk / "x64/Release") + os.pathsep + env["PATH"]
             run("cargo", "test", "--locked", "update::platform::tests", env=env)
-            run("cargo", "build", "--locked", "--release", env=env)
-            shutil.copy2(target / "release/gilgamesh.exe", binary / "Gilgamesh.exe")
+            source = build_binary(env, release=True)
+            shutil.copy2(source, binary / "Gilgamesh.exe")
             shutil.copy2(sdk / "x64/Release/WinSparkle.dll", binary)
             for license_file in sdk.glob("COPYING*"):
                 shutil.copy2(license_file, resources / "Notices" / f"WinSparkle-{license_file.name}")
             assets.append(updates.windows_installer(package, output))
+    # Explicit CI output stays isolated from local archives and other versions.
     if args.output:
-        args.output.mkdir()
+        args.output.mkdir(parents=True)
         for file in assets:
             shutil.copy2(file, args.output)
         updates.write_manifest(args.output, key, MAC)
-    print(f"Verified native package: {output}")
+    else:
+        dist = ROOT / "dist"
+        dist.mkdir(exist_ok=True)
+        for file in assets:
+            file.replace(dist / file.name)
+    print(f"Verified native package: {args.output or ROOT / 'dist'}")
 
 
 if __name__ == "__main__":
