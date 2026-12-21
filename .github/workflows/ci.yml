@@ -54,5 +54,6 @@ jobs:
             python3 -m venv .venv
             PYTHON=.venv/bin/python
           fi
+          "$PYTHON" scripts/test_dev.py
           "$PYTHON" -m pip install -r scripts/requirements-build.txt
           "$PYTHON" scripts/package.py

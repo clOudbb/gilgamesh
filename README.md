@@ -29,7 +29,15 @@ Windows 便携 ZIP、开发版和旧版本从 [GitHub Releases](https://github.c
 
 ## 开发与验证
 
-安装 Rust stable、rustfmt、Clippy 及平台构建工具。下载功能需要内置引擎，开发时可用可信的原版 CLI 绝对路径。构建应用包见[打包步骤](scripts/README.md)。
+安装 Rust stable、rustfmt、Clippy、Python 3.11–3.14 及平台构建工具。在项目根目录运行以下命令即可构建并启动带有 gallery-dl 的开发版。Windows 使用 Git Bash，或在 PowerShell 执行 `py -3 scripts/dev.py`。
+
+```sh
+./scripts/run.sh
+```
+
+每次启动前由 Cargo 检查改动。首次构建会准备内置引擎，通常需要联网。后续构建复用引擎，成功后更新 `target/desktop/` 下的同一份应用。可加 `--build-only` 只构建，或加 `--path` 只查看路径。发行包另见[打包步骤](scripts/README.md)。
+
+单独运行 Rust 检查或使用已有的原版 CLI 调试时，可以执行以下命令。
 
 ```sh
 sh scripts/check.sh
