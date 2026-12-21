@@ -1,7 +1,7 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod core;
-mod gallery;
+mod engines;
 mod library;
 mod store;
 mod ui;
@@ -21,8 +21,7 @@ fn main() -> Result<()> {
         .filter(|d| d.is_absolute())
         .unwrap_or(root);
     let db = store::Store::open(root.clone());
-    let mut engines = core::Engines::default();
-    engines.register(gallery::Gallery::new(root));
+    let engines = engines::bundled(root);
     gpui_kit::application()
         .with_assets(assets::AllAssets)
         .run(move |cx| {
@@ -65,23 +64,32 @@ fn main() -> Result<()> {
                 }),
                 ..Default::default()
             };
-            let opened = match db {
-                Ok(store) => gpui_kit::open_window(options, cx, move |win, cx| {
+            match db {
+                Ok(store) => open_startup_window(options, cx, move |win, cx| {
                     cx.new(|cx| ui::Desktop::new(store, std::sync::Arc::new(engines), win, cx))
-                })
-                .map(|_| ()),
+                }),
                 Err(error) => {
-                    gpui_kit::open_window(options, cx, move |_, cx| cx.new(|_| StartupError(error)))
-                        .map(|_| ())
+                    open_startup_window(options, cx, move |_, cx| cx.new(|_| StartupError(error)))
                 }
-            };
-            if let Err(error) = opened {
-                eprintln!("Window initialization failed: {error}");
-                cx.quit();
             }
-            cx.activate(true);
         });
     Ok(())
+}
+
+fn open_startup_window<V: Render>(
+    options: WindowOptions,
+    cx: &mut App,
+    build: impl FnOnce(&mut Window, &mut App) -> Entity<V> + 'static,
+) {
+    let opening = gpui_kit::open_window(options, cx, build);
+    cx.spawn(async move |cx| match opening.await {
+        Ok(_) => cx.update(|cx| cx.activate(true)),
+        Err(error) => {
+            eprintln!("Window initialization failed: {error}");
+            cx.update(|cx| cx.quit());
+        }
+    })
+    .detach();
 }
 
 gpui_kit::actions!(gilgamesh, [Quit, OpenSettings, CheckUpdates]);

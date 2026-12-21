@@ -1,6 +1,6 @@
 # Gilgamesh
 
-Gilgamesh 是一个用 Rust 和 GPUI 构建的本地媒体库与下载管理器。桌面目标平台为 macOS Apple Silicon 和 Windows x64。下载由原版 gallery-dl 1.32.20 CLI 执行。
+Gilgamesh 是一个用 Rust 和 GPUI 构建的本地媒体库与下载管理器。桌面目标平台为 macOS Apple Silicon 和 Windows x64。下载由随应用提供的原版 [gallery-dl CLI](scripts/engines/gallery_dl/requirements.txt) 执行。
 
 ## 使用
 
@@ -44,6 +44,8 @@ Windows 便携 ZIP、开发版和旧版本从 [GitHub Releases](https://github.c
 
 ## 开发与验证
 
+应用通过 GPUI Kit 1.1.0 使用官方 GPUI 0.3.0。下载引擎的 Rust 适配器位于 [src/engines](src/engines)，版本、打包和兼容性检查位于 [scripts/engines](scripts/engines)。运行 `python3 scripts/check_engines.py` 可查询稳定版和变更记录。维护者在[发版前](scripts/README.md#下载引擎版本检查)逐项决定是否更新。
+
 安装 Rust stable、rustfmt、Clippy、Python 3.11–3.14 及平台构建工具。在项目根目录运行以下命令即可构建并启动带有 gallery-dl 的开发版。Windows 使用 Git Bash，或在 PowerShell 执行 `py -3 scripts/dev.py`。
 
 ```sh
@@ -67,7 +69,7 @@ Windows PowerShell 用 `$env:GILGAMESH_GALLERY_DL` 指向对应的可执行文�
 
 版本变更见[更新日志](CHANGELOG.md)。如有问题或建议，请提交到 [GitHub Issues](https://github.com/clOudbb/gilgamesh/issues)。
 
-推送到 `master` 或向该分支提交 PR 时，[CI](.github/workflows/ci.yml) 会在 macOS 和 Windows 上运行检查。手动触发 CI 还会验证本机打包和内置下载引擎。
+推送到 `master` 或向该分支提交 PR 时，[CI](.github/workflows/ci.yml) 会在 macOS 和 Windows 上运行检查。PR 和手动触发的 CI 还会验证本机打包和内置下载引擎。
 
 ## 许可证
 

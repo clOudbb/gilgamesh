@@ -12,6 +12,8 @@ import tomllib
 import urllib.request
 import zipfile
 
+import engines
+
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf8"))["package"]
@@ -106,7 +108,7 @@ def manifest(directory, key, mac):
         with (directory / name).open("rb") as f:
             digests[name] = hashlib.file_digest(f, "sha256").hexdigest()
     return dict(platform="macOS-arm64" if mac else "Windows-x64", version=VERSION,
-                public_key=key, sha256=digests, revision=os.getenv("GITHUB_SHA"))
+                engines=engines.versions(), public_key=key, sha256=digests, revision=os.getenv("GITHUB_SHA"))
 
 
 def write_manifest(directory, key, mac):

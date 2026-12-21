@@ -1,6 +1,5 @@
 """Build a native, local desktop distribution using a dedicated Python venv."""
 
-from importlib import metadata
 from pathlib import Path
 import argparse
 import json
@@ -10,16 +9,15 @@ import plistlib
 import shutil
 import subprocess
 import sys
-import sysconfig
 import tempfile
 import zipfile
 
+import engines
 import update_sdk as updates
 
 
 ROOT = Path(__file__).resolve().parents[1]
 MAC = sys.platform == "darwin"
-VERSION = "1.32.20"
 
 
 def run(*args, **opts):
@@ -49,49 +47,20 @@ def build_binary(env, *, release):
     raise SystemExit("Cargo did not report a Gilgamesh executable.")
 
 
-def freeze_engine(destination, python=sys.executable):
-    # The development build may use a temporary isolated Python environment.
-    entry = subprocess.check_output(
-        [python, "-I", "-X", "utf8", "-c", "import gallery_dl; print(gallery_dl.__file__)"], encoding="utf-8",
-    ).strip()
-    with tempfile.TemporaryDirectory(prefix="freeze-") as scratch:
-        run(python, "-m", "PyInstaller", "--onedir", "--noupx",
-            "--name", "gallery-dl", "--collect-all", "gallery_dl", "--hidden-import", "sqlite3",
-            "--distpath", scratch + "/dist", "--workpath", scratch + "/work",
-            "--specpath", scratch, str(Path(entry).with_name("__main__.py")),
-            env=dict(os.environ, PYINSTALLER_CONFIG_DIR=scratch))
-        shutil.copytree(Path(scratch) / "dist/gallery-dl", destination, symlinks=True)
-
-
 def sign_mac_app(package):
     run("codesign", "--force", "--sign", "-", str(package))
     run("codesign", "--verify", "--strict", str(package))
 
 
-def notices(dest, gallery):
+def notices(dest):
     dest.mkdir(parents=True)
     shutil.copy2(ROOT / "scripts/LICENSE-Radix-Colors", dest)
     shutil.copy2(__file__, dest)
     shutil.copy2(ROOT / "scripts/update_sdk.py", dest)
-    python = Path(sysconfig.get_path("stdlib")) / "LICENSE.txt"
-    if not python.is_file():
-        python = Path(sys.base_prefix) / "LICENSE.txt"
-    shutil.copy2(python, dest / "LICENSE-Python.txt")
-    with zipfile.ZipFile(dest / "gallery-dl-source.zip", "w", zipfile.ZIP_DEFLATED, strict_timestamps=False) as archive:
-        for file in gallery.rglob("*"):
-            if file.is_file() and "__pycache__" not in file.parts:
-                archive.write(file, file.relative_to(gallery.parent))
-    names = ["gallery_dl", "requests", "certifi", "urllib3", "idna",
-             "charset-normalizer", "pyinstaller"]
-    versions = {}
-    for name in names:
-        dist = metadata.distribution(name)
-        versions[name] = dist.version
-        for file in dist.files or []:
-            if file.name.lower().startswith(("license", "copying", "notice")):
-                shutil.copy2(dist.locate_file(file), dest / f"{name}-{file.name}")
-    (dest / "runtime.json").write_text(
-        json.dumps({"python": sys.version, "packages": versions}, indent=2), encoding="utf-8")
+    shutil.copy2(ROOT / "scripts/requirements-build.txt", dest)
+    engines.copy_sources(ROOT / "scripts/engines", dest / "engines")
+    for engine in engines.BUNDLED:
+        engine.notices(dest)
     info = json.loads(subprocess.check_output(
         ["cargo", "metadata", "--locked", "--offline", "--format-version", "1",
          "--filter-platform", "aarch64-apple-darwin" if MAC else "x86_64-pc-windows-msvc"],
@@ -116,7 +85,7 @@ def main():
     if args.output and not args.updates:
         parser.error("--output requires --updates")
     check_platform()
-    if sys.prefix == sys.base_prefix or metadata.version("gallery_dl") != VERSION:
+    if sys.prefix == sys.base_prefix:
         raise SystemExit("Use the isolated build environment in scripts/README.md.")
     target = ROOT / "target"
     target.mkdir(exist_ok=True)
@@ -135,7 +104,6 @@ def build_release(args, output):
         run(sys.executable, "scripts/test_updates.py",
             env=dict(build_env, SPARKLE_SIGN_TOOL=str(sdk / "bin/sign_update")))
     source = build_binary(build_env, release=True)
-    gallery = Path(metadata.distribution("gallery_dl").locate_file("gallery_dl"))
     suffix = "" if MAC else ".exe"
     package = output / ("Gilgamesh.app" if MAC else "Gilgamesh")
     binary = package / "Contents/MacOS" if MAC else package
@@ -148,21 +116,18 @@ def build_release(args, output):
         if sdk:
             shutil.copytree(sdk / "Sparkle.framework", package / "Contents/Frameworks/Sparkle.framework",
                             symlinks=True)
-    freeze_engine(resources / "engine")
-    notices(resources / "Notices", gallery)
+    for engine in engines.BUNDLED:
+        engine.freeze(resources)
+    engines.verify(resources)
+    notices(resources / "Notices")
     if MAC:
         if sdk:
             shutil.copy2(sdk / "LICENSE", resources / "Notices/LICENSE-Sparkle")
         sign_mac_app(package)
         if sdk:
             run("codesign", "--verify", "--deep", "--strict", str(package))
-    cli = resources / "engine" / ("gallery-dl" + suffix)
-    run(str(cli), "--config-ignore", "--version")
-    env = dict(build_env, GILGAMESH_GALLERY_DL=str(cli), NO_PROXY="127.0.0.1", no_proxy="127.0.0.1")
-    # The CLI integration test runs outside a .app and must not import the
-    # app-only Sparkle framework. The native bridge is exercised separately.
-    env.pop("GILGAMESH_UPDATE_SDK", None)
-    run("cargo", "test", "--locked", "loopback_download", "--", "--ignored", env=env)
+    for engine in engines.BUNDLED:
+        engine.smoke(resources, build_env)
     assets = []
     if MAC and sdk:
         stage = output / "image"
