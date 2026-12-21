@@ -1,9 +1,98 @@
 use super::*;
 use library::{Kind, Order};
 
+use crate::store::{FolderConflict, FolderStamp, Vault};
+use gpui_kit::component::{Disableable, checkbox::Checkbox, menu::PopupMenu};
+
+pub(super) fn library_menu(
+    key: LibraryKey,
+    view: WeakEntity<Desktop>,
+) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu {
+    move |menu, _, _| {
+        let key = key.clone();
+        let view = view.clone();
+        menu.item(
+            PopupMenuItem::new("删除库")
+                .icon(icon("trash"))
+                .on_click(move |_, win, cx| {
+                    let _ = view.update(cx, |s, cx| s.confirm_removal(key.clone(), win, cx));
+                }),
+        )
+    }
+}
+
+pub(super) fn file_menu(
+    mut menu: PopupMenu,
+    view: &WeakEntity<Desktop>,
+    file: &Entry,
+    index: usize,
+    cx: &mut App,
+) -> PopupMenu {
+    let _ = view.update(cx, |s, cx| {
+        if s.library.items.get(index) == Some(file) {
+            s.selection = Some(index);
+            cx.notify();
+        }
+    });
+    let item = |name: &'static str,
+                symbol: &str,
+                action: fn(&mut Desktop, usize, &mut Window, &mut Cx)| {
+        let view = view.clone();
+        let file = file.clone();
+        PopupMenuItem::new(name)
+            .icon(icon(symbol))
+            .on_click(move |_, win, cx| {
+                let _ = view.update(cx, |s, cx| {
+                    if s.library.items.get(index) != Some(&file) {
+                        s.notice = Some("文件列表已变化，请重新选择文件".into());
+                    } else {
+                        s.selection = Some(index);
+                        win.focus(&s.focus, cx);
+                        action(s, index, win, cx);
+                    }
+                    cx.notify()
+                });
+            })
+    };
+    if file.dimensions.is_some() {
+        menu = menu.item(item("快速预览", "maximize-2", |s, i, _, _| {
+            s.open_preview(i)
+        }));
+    }
+    menu.item(item("打开文件", "external-link", |s, i, _, cx| {
+        cx.open_with_system(&s.library.items[i].path)
+    }))
+    .item(item("显示所在位置", "folder-open", |s, i, _, cx| {
+        cx.reveal_path(&s.library.items[i].path)
+    }))
+    .separator()
+    .item(item("重命名", "pencil", |s, _, win, cx| {
+        s.rename(win, cx)
+    }))
+    .item(item(
+        if cfg!(target_os = "macos") {
+            "移至废纸篓"
+        } else {
+            "移至回收站"
+        },
+        "trash",
+        |s, _, _, cx| s.delete(cx),
+    ))
+}
+
 pub(super) enum Dialog {
     Rename(Entry, Entity<InputState>),
     Delete(Entry),
+    RemoveLibrary {
+        key: LibraryKey,
+        path: PathBuf,
+        delete: crate::core::Check<FolderStamp>,
+        checked: bool,
+    },
+    Conflict {
+        target: FolderConflict,
+        checked: bool,
+    },
 }
 pub(super) fn label(text: impl Into<SharedString>, p: Palette) -> Div {
     div()
@@ -35,9 +124,18 @@ impl Desktop {
 
     pub(super) fn key(&mut self, e: &KeyDownEvent, win: &mut Window, cx: &mut Cx) {
         let key = e.keystroke.key.as_str();
-        if self.dialog.is_none()
-            && (e.keystroke.modifiers.platform || e.keystroke.modifiers.control)
-        {
+        if self.dialog.is_some() {
+            if key == "escape" {
+                self.dialog = None;
+                win.focus(&self.focus, cx);
+                cx.notify();
+            }
+            return;
+        }
+        if self.preview.is_some() && self.preview_key(key, win, cx) {
+            return;
+        }
+        if e.keystroke.modifiers.platform || e.keystroke.modifiers.control {
             match key {
                 "1" => self.navigate(Screen::Library, win, cx),
                 "2" => self.navigate(Screen::Downloads, win, cx),
@@ -63,13 +161,12 @@ impl Desktop {
             return;
         }
         if key == "escape" {
-            self.dialog = None;
             self.preview = None;
             win.focus(&self.focus, cx);
             cx.notify();
             return;
         }
-        if self.dialog.is_some() || !self.focus.is_focused(win) {
+        if !self.focus.is_focused(win) {
             return;
         }
         match key {
@@ -77,24 +174,28 @@ impl Desktop {
             "left" | "up" => self.change_selection(-1, cx),
             "f2" if self.preview.is_none() => self.rename(win, cx),
             "delete" | "backspace" if self.preview.is_none() => self.delete(cx),
-            "space" if self.selection.is_some() => {
-                self.preview = if self.preview.is_some() {
-                    None
+            "space" if let Some(i) = self.selection => {
+                if self.preview.is_some() {
+                    self.preview = None;
                 } else {
-                    self.selection
-                };
+                    self.open_preview(i);
+                }
                 cx.notify()
             }
-            "enter" if let Some(i) = self.preview.or(self.selection) => {
+            "enter" if let Some(i) = self.preview.as_ref().map(|v| v.index).or(self.selection) => {
                 cx.open_with_system(&self.library.items[i].path)
             }
             _ => {}
         }
     }
 
-    fn change_selection(&mut self, delta: isize, cx: &mut Cx) {
-        if self.preview.is_some() {
-            self.preview = library::adjacent(&self.indices, self.preview, delta)
+    pub(super) fn change_selection(&mut self, delta: isize, cx: &mut Cx) {
+        if let Some(viewer) = &self.preview {
+            if let Some(next) = library::adjacent(&self.indices, Some(viewer.index), delta)
+                && next != viewer.index
+            {
+                self.open_preview(next);
+            }
         } else {
             self.selection = library::adjacent(&self.indices, self.selection, delta);
             self.reveal = true;
@@ -217,23 +318,6 @@ impl Desktop {
                                 .truncate()
                                 .child(format!("·  {}", self.library.items[i].name())),
                         )
-                        .child(
-                            tool("rename", "pencil", "重命名")
-                                .on_click(cx.listener(|s, _, win, cx| s.rename(win, cx))),
-                        )
-                        .child(
-                            tool("trash", "trash", "移至废纸篓或回收站")
-                                .on_click(cx.listener(|s, _, _, cx| s.delete(cx))),
-                        )
-                        .child(
-                            tool("preview", "maximize-2", "预览 · 空格").on_click(cx.listener(
-                                |s, _, win, cx| {
-                                    s.preview = s.selection;
-                                    win.focus(&s.focus, cx);
-                                    cx.notify()
-                                },
-                            )),
-                        )
                     }),
             )
     }
@@ -296,50 +380,6 @@ impl Desktop {
             )
     }
 
-    pub(super) fn viewer(&mut self, i: usize, win: &mut Window, cx: &mut Cx) -> Div {
-        let photo = self.photo(i, true, win, cx);
-        column()
-            .absolute()
-            .inset_0()
-            .occlude()
-            .bg(rgb(0x111113))
-            .text_color(white())
-            .p_5()
-            .child(
-                row()
-                    .gap_4()
-                    .child(
-                        div()
-                            .truncate()
-                            .flex_1()
-                            .child(self.library.items[i].name()),
-                    )
-                    .child(
-                        tool("exit-preview", "x", "返回 · Esc").on_click(cx.listener(
-                            |s, _, _, cx| {
-                                s.preview = None;
-                                cx.notify()
-                            },
-                        )),
-                    ),
-            )
-            .child(
-                row()
-                    .min_h_0()
-                    .flex_1()
-                    .gap_4()
-                    .py_4()
-                    .child(
-                        tool("previous", "chevron-left", "上一张")
-                            .on_click(cx.listener(|s, _, _, cx| s.change_selection(-1, cx))),
-                    )
-                    .child(div().h_full().min_w_0().flex_1().child(photo))
-                    .child(
-                        tool("next", "chevron-right", "下一张")
-                            .on_click(cx.listener(|s, _, _, cx| s.change_selection(1, cx))),
-                    ),
-            )
-    }
     fn rename(&mut self, win: &mut Window, cx: &mut Cx) {
         if let Some(i) = self.selection {
             let e = self.library.items[i].clone();
@@ -355,8 +395,110 @@ impl Desktop {
             cx.notify()
         }
     }
+    fn confirm_removal(&mut self, key: LibraryKey, win: &mut Window, cx: &mut Cx) {
+        let Ok(folder) = self.db.data.library_path(&key) else {
+            return;
+        };
+        let path = folder.to_owned();
+        let delete = self.db.folder_stamp(&path, Some(&key));
+        self.dialog = Some(Dialog::RemoveLibrary {
+            key,
+            path,
+            delete,
+            checked: false,
+        });
+        self.notice = None;
+        win.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    fn accept_dialog(&mut self, win: &mut Window, cx: &mut Cx) {
+        let Some(dialog) = self.dialog.take() else {
+            return;
+        };
+        win.focus(&self.focus, cx);
+        self.notice = None;
+        match &dialog {
+            Dialog::Conflict { target, checked } => {
+                if *checked && let Ok(stamp) = &target.replace {
+                    self.join_queue(Some(stamp), win, cx);
+                }
+            }
+            Dialog::RemoveLibrary {
+                key,
+                delete,
+                checked,
+                ..
+            } => {
+                let stamp = if *checked {
+                    let Ok(stamp) = delete else { return };
+                    Some(stamp)
+                } else {
+                    None
+                };
+                let active = (self.db.data.selected, self.db.data.folder.clone());
+                if let Err(e) = self.db.remove_library(key, stamp, &Vault) {
+                    self.notice = Some(e.into());
+                }
+                if active != (self.db.data.selected, self.db.data.folder.clone()) {
+                    self.reset_library(win, cx);
+                } else if *checked {
+                    self.refresh(cx);
+                }
+            }
+            Dialog::Rename(file, _) | Dialog::Delete(file) => {
+                let Some(root) = self.db.data.current_folder() else {
+                    return;
+                };
+                let result = if let Dialog::Rename(_, field) = &dialog {
+                    file.rename(root, &self.db.root, &field.read(cx).value())
+                        .map(|_| ())
+                } else {
+                    file.trash(root, &self.db.root)
+                };
+                if let Err(e) = result {
+                    self.notice = Some(format!("未完成操作 · {e}"));
+                    self.dialog = Some(dialog);
+                } else {
+                    self.refresh(cx)
+                }
+            }
+        }
+        cx.notify();
+    }
+
     pub(super) fn modal(&self, d: &Dialog, cx: &mut Cx) -> Div {
         let p = Palette::get(cx);
+        let trash = if cfg!(target_os = "macos") {
+            "废纸篓"
+        } else {
+            "回收站"
+        };
+        let path_label = |path: &std::path::Path| {
+            div()
+                .id("dialog-path")
+                .max_h(px(112.))
+                .overflow_scroll()
+                .p_2()
+                .rounded_md()
+                .bg(p.tile)
+                .child(path.display().to_string())
+        };
+        let check = |text: &'static str, value: bool, disabled: bool, cx: &mut Cx| {
+            Checkbox::new("confirm-files")
+                .label(text)
+                .checked(value)
+                .disabled(disabled)
+                .on_change(cx.listener(|s, value: &bool, _, cx| {
+                    if let Some(
+                        Dialog::RemoveLibrary { checked, .. } | Dialog::Conflict { checked, .. },
+                    ) = &mut s.dialog
+                    {
+                        *checked = *value;
+                        cx.notify();
+                    }
+                }))
+        };
         let (title_text, body, accept) = match d {
             Dialog::Rename(_, field) => (
                 "重命名文件",
@@ -371,6 +513,41 @@ impl Desktop {
                     .child(label("本地文件将被移除。下载记录和去重归档会保留。", p))
                     .into_any_element(),
                 Button::new("apply").danger().label("移除文件"),
+            ),
+            Dialog::RemoveLibrary { key, path, delete, checked } => (
+                match key {
+                    LibraryKey::Local(_) => "删除本地库？",
+                    LibraryKey::Remote(_) => "删除远端库？",
+                },
+                column().gap_3()
+                    .child(path_label(path))
+                    .child(label("默认只解除 Gilgamesh 与文件夹的关联。下载任务和历史记录会保留。", p))
+                    .child(check("同时删除本地文件", *checked, delete.is_err(), cx))
+                    .child(match delete {
+                        Ok(_) => label(format!("勾选后，整个文件夹及其全部内容（包括未显示的文件）将移至{trash}。"), p)
+                            .when(*checked, |v| v.text_color(p.danger_icon)),
+                        Err(reason) => label(*reason, p).text_color(p.warning),
+                    })
+                    .into_any_element(),
+                Button::new("apply").danger().label(if *checked { "删除库和文件夹" } else { "仅解除关联" }),
+            ),
+            Dialog::Conflict { target, checked } => (
+                "保存位置已存在同名项目",
+                column().gap_3()
+                    .child(path_label(&target.path))
+                    .child("返回修改远端库名称可保留原有内容。")
+                    .child(match &target.replace {
+                        Ok(stamp) => column().gap_3()
+                            .when_some(stamp.linked.as_ref(), |v, key| v.child(label(match key {
+                                LibraryKey::Remote(_) => "这也会替换原远端库及其同步来源，下载记录保留。",
+                                LibraryKey::Local(_) => "该文件夹已关联本地库，该库的内容也将被替换。",
+                            }, p)))
+                            .child(label(format!("加入队列时会将原文件夹及全部内容移至{trash}，再新建同名文件夹。下载仍按所选去重规则执行，失败或跳过时不会自动恢复。"), p).text_color(p.danger_icon))
+                            .child(check("我确认覆盖整个文件夹", *checked, false, cx)),
+                        Err(reason) => column().child(label(*reason, p).text_color(p.warning)),
+                    })
+                    .into_any_element(),
+                Button::new("apply").danger().label("覆盖并加入队列").disabled(!*checked || target.replace.is_err()),
             ),
         };
         row()
@@ -400,27 +577,17 @@ impl Desktop {
                                     cx.notify()
                                 },
                             )))
-                            .child(accept.on_click(cx.listener(|s, _, win, cx| {
-                                let Some(root) = s.db.data.current_folder() else {
-                                    return;
-                                };
-                                let result = match &s.dialog {
-                                    Some(Dialog::Rename(file, field)) => file
-                                        .rename(root, &s.db.root, &field.read(cx).value())
-                                        .map(|_| ()),
-                                    Some(Dialog::Delete(file)) => file.trash(root, &s.db.root),
-                                    None => return,
-                                };
-                                if let Err(e) = result {
-                                    s.notice = Some(format!("未完成操作 · {e}"))
-                                } else {
-                                    s.dialog = None;
-                                    s.notice = None;
-                                    win.focus(&s.focus, cx);
-                                    s.refresh(cx)
-                                }
-                                cx.notify()
-                            }))),
+                            .when(matches!(d, Dialog::Conflict { .. }), |row| {
+                                row.child(primary(Button::new("change-name").label("返回改名"), cx)
+                                    .on_click(cx.listener(|s, _, win, cx| {
+                                        if let Some(Dialog::Conflict { target, .. }) = s.dialog.take() {
+                                            s.edit_download_name(&target.path, win, cx);
+                                        }
+                                    })))
+                            })
+                            .when(!matches!(d, Dialog::Conflict { target, .. } if target.replace.is_err()), |row| {
+                                row.child(accept.on_click(cx.listener(|s, _, win, cx| s.accept_dialog(win, cx))))
+                            }),
                     ),
             )
     }

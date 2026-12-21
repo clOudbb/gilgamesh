@@ -1,6 +1,6 @@
 use super::{Check, Url, Value, json, site_for};
 use crate::core::{Control, FilterField, Options};
-use Control::{Choices, Date, Multiple, Text};
+use Control::{Choices, Date, Formats, Multiple, NumberRange, Tags, Text};
 
 const fn field(
     key: &'static str,
@@ -15,15 +15,87 @@ const fn field(
         hint,
         control,
         site,
+        group: "",
+        requires: None,
     }
 }
-const TOGGLE: &[(&str, &str)] = &[("on", "包含"), ("off", "排除")];
+
+const fn extra(mut f: FilterField) -> FilterField {
+    f.group = "更多站点选项";
+    f
+}
+
+const fn requires(
+    mut f: FilterField,
+    key: &'static str,
+    any: &'static [&'static str],
+) -> FilterField {
+    f.requires = Some((key, any));
+    f
+}
+
+const fn advanced(key: &'static str, label: &'static str, hint: &'static str) -> FilterField {
+    let mut f = field(key, label, hint, Text, None);
+    f.group = "序号、子站点与自定义条件";
+    f
+}
+
+const PIXIV: Option<&str> = Some("pixiv");
+const X: Option<&str> = Some("twitter");
+const PAW: Option<&str> = Some("pawchive");
+const TOGGLE: Control = Choices(&[("on", "包含"), ("off", "排除")]);
+const SWITCH: Control = Choices(&[("on", "开启"), ("off", "关闭")]);
+const NOVELS: &[&str] = &["novel-user", "novel-bookmark"];
+// gallery-dl 1.32.20 util.EXTS_* plus the text formats emitted by Pixiv and X.
+// These are shortcuts, not a whitelist of what extractors can download.
+const FORMATS: Control = Formats(&[
+    (
+        "图片",
+        &[
+            "jpg", "jpeg", "png", "webp", "gif", "avif", "heic", "heif", "bmp", "svg", "psd", "ico",
+        ],
+    ),
+    (
+        "视频",
+        &[
+            "mp4", "m4v", "mov", "webm", "mkv", "ogv", "flv", "avi", "wmv",
+        ],
+    ),
+    (
+        "压缩包",
+        &["zip", "rar", "7z", "tar", "gz", "bz2", "lzma", "xz"],
+    ),
+    ("文本", &["txt", "htm"]),
+]);
+
 pub(super) const FIELDS: &[FilterField] = &[
     field("from", "开始日期", "不限起始日", Date, None),
     field("until", "结束日期", "不限结束日", Date, None),
-    field("types", "文件类型", "jpg, png, webp, gif …", Text, None),
-    field("tags", "包含标签", "任意一个匹配，用逗号分隔", Text, None),
-    field("omit", "排除标签", "与包含标签二选一", Text, None),
+    field(
+        "types",
+        "文件类型",
+        "其他扩展名，多个用逗号分隔",
+        FORMATS,
+        None,
+    ),
+    field(
+        "tags",
+        "包含标签",
+        "匹配任一标签，用半角空格或逗号分隔",
+        Tags,
+        None,
+    ),
+    field(
+        "omit",
+        "排除标签",
+        "与包含标签二选一，用半角空格或逗号分隔",
+        Tags,
+        None,
+    ),
+    field("total_bookmarks", "收藏数", "", NumberRange, PIXIV),
+    field("total_view", "浏览数", "", NumberRange, PIXIV),
+    field("total_comments", "评论数", "", NumberRange, PIXIV),
+    field("page_count", "作品页数", "", NumberRange, PIXIV),
     field(
         "collections",
         "作品来源",
@@ -37,20 +109,35 @@ pub(super) const FIELDS: &[FilterField] = &[
             ("novel-user", "小说"),
             ("novel-bookmark", "收藏的小说"),
         ]),
-        Some("pixiv"),
+        PIXIV,
     ),
     field(
-        "tag_language",
-        "标签语言",
-        "",
-        Choices(&[
-            ("japanese", "日语"),
-            ("translated", "译文"),
-            ("original", "两者"),
-        ]),
-        Some("pixiv"),
+        "art_kind",
+        "作品类别",
+        "不限",
+        Multiple(&[("illust", "插画"), ("manga", "漫画"), ("ugoira", "动图")]),
+        PIXIV,
     ),
-    field("animation", "动图", "", Choices(TOGGLE), Some("pixiv")),
+    field(
+        "rating",
+        "作品分级",
+        "不限",
+        Multiple(&[("General", "全年龄"), ("R-18", "R-18"), ("R-18G", "R-18G")]),
+        PIXIV,
+    ),
+    field(
+        "animation",
+        "动图下载",
+        "",
+        Choices(&[("on", "ZIP"), ("original", "原始帧"), ("off", "排除")]),
+        PIXIV,
+    ),
+    field("favorite_count", "点赞数", "", NumberRange, X),
+    field("retweet_count", "转发数", "", NumberRange, X),
+    field("reply_count", "回复数", "", NumberRange, X),
+    field("quote_count", "引用数", "", NumberRange, X),
+    field("bookmark_count", "书签数", "", NumberRange, X),
+    field("view_count", "浏览数", "", NumberRange, X),
     field(
         "timeline",
         "内容来源",
@@ -68,20 +155,30 @@ pub(super) const FIELDS: &[FilterField] = &[
             ("background", "背景"),
             ("info", "资料"),
         ]),
-        Some("twitter"),
+        X,
     ),
-    field("reposts", "转发", "", Choices(TOGGLE), Some("twitter")),
-    field("responses", "回复", "", Choices(TOGGLE), Some("twitter")),
-    field("movies", "视频", "", Choices(TOGGLE), Some("twitter")),
-    field("quotes", "引用帖", "", Choices(TOGGLE), Some("twitter")),
-    field("cards", "卡片图片", "", Choices(TOGGLE), Some("twitter")),
     field(
-        "versions",
-        "历史版本",
+        "reposts",
+        "转发",
         "",
-        Choices(&[("all", "全部"), ("unique", "仅不同文件"), ("off", "排除")]),
-        Some("pawchive"),
+        Choices(&[("on", "包含"), ("original", "用原帖数据"), ("off", "排除")]),
+        X,
     ),
+    field(
+        "responses",
+        "回复",
+        "",
+        Choices(&[("on", "包含"), ("self", "仅作者自回复"), ("off", "排除")]),
+        X,
+    ),
+    field("movies", "视频", "", TOGGLE, X),
+    field("quotes", "引用帖", "", TOGGLE, X),
+    requires(
+        field("quoted-expand", "补全引用帖", "", SWITCH, X),
+        "quotes",
+        &["on"],
+    ),
+    field("pinned", "置顶帖", "", TOGGLE, X),
     field(
         "assets",
         "文件来源",
@@ -91,40 +188,201 @@ pub(super) const FIELDS: &[FilterField] = &[
             ("attachments", "附件"),
             ("inline", "正文图片"),
         ]),
-        Some("pawchive"),
+        PAW,
     ),
-    field("posts", "作品序号", "例如 1-20 或 1,3,5-10", Text, None),
     field(
-        "files",
-        "文件序号",
-        "例如 2-10 或 1:24:3，受全局上限约束",
+        "versions",
+        "历史版本",
+        "",
+        Choices(&[("all", "全部"), ("unique", "仅不同文件"), ("off", "排除")]),
+        PAW,
+    ),
+    requires(
+        field(
+            "order-revisions",
+            "版本顺序",
+            "",
+            Choices(&[("desc", "从新到旧"), ("asc", "从旧到新")]),
+            PAW,
+        ),
+        "versions",
+        &["all", "unique"],
+    ),
+    field(
+        "original",
+        "下载内容",
+        "",
+        Choices(&[("on", "原件"), ("off", "仅预览图")]),
+        PAW,
+    ),
+    field("paw_previews", "预览图回退", "", SWITCH, PAW),
+    field(
+        "deferred",
+        "临时大文件",
+        "",
+        Choices(&[
+            ("on", "包含"),
+            ("only", "有大文件时仅取大文件"),
+            ("off", "排除"),
+        ]),
+        PAW,
+    ),
+    field("count", "每作文件数", "", NumberRange, None),
+    extra(field("pixiv_width", "作品宽度", "像素", NumberRange, PIXIV)),
+    extra(field(
+        "pixiv_height",
+        "作品高度",
+        "像素",
+        NumberRange,
+        PIXIV,
+    )),
+    extra(field(
+        "is_bookmarked",
+        "收藏状态",
+        "",
+        Choices(&[("on", "已收藏"), ("off", "未收藏")]),
+        PIXIV,
+    )),
+    extra(field(
+        "tag_language",
+        "标签语言",
+        "",
+        Choices(&[
+            ("japanese", "日语"),
+            ("translated", "译文"),
+            ("original", "原文与译文"),
+        ]),
+        PIXIV,
+    )),
+    extra(field(
+        "pixiv_max",
+        "提取作品数",
+        "每个来源的提取上限，筛选前计数",
         Text,
-        None,
-    ),
-    field("children", "子链接序号", "例如 1-5", Text, None),
-    field(
-        "allow",
-        "允许的子站点",
-        "例如 pixiv 或 pixiv:artworks",
+        PIXIV,
+    )),
+    extra(requires(
+        field("bookmark_cursor", "收藏起点", "起始收藏 ID", Text, PIXIV),
+        "collections",
+        &["favorite"],
+    )),
+    extra(requires(
+        field("covers", "小说封面", "", TOGGLE, PIXIV),
+        "collections",
+        NOVELS,
+    )),
+    extra(requires(
+        field("embeds", "小说插图", "", TOGGLE, PIXIV),
+        "collections",
+        NOVELS,
+    )),
+    extra(field("sanity", "补查作品", "", SWITCH, PIXIV)),
+    extra(field("x_width", "媒体宽度", "像素", NumberRange, X)),
+    extra(field("x_height", "媒体高度", "像素", NumberRange, X)),
+    extra(field("duration", "视频时长", "秒", NumberRange, X)),
+    extra(field("bitrate", "视频码率", "bit/s", NumberRange, X)),
+    extra(field(
+        "lang",
+        "帖子语言",
+        "语言代码，例如 zh, ja, en",
         Text,
-        None,
-    ),
-    field("deny", "排除的子站点", "与允许的子站点二选一", Text, None),
-    field("post_rule", "作品条件", "例如 score >= 50", Text, None),
-    field(
+        X,
+    )),
+    extra(field(
+        "sensitive",
+        "敏感标记",
+        "",
+        Choices(&[("on", "仅已标记"), ("off", "排除已标记")]),
+        X,
+    )),
+    extra(field("x_previews", "视频预览图", "", TOGGLE, X)),
+    extra(field(
+        "size",
+        "图片尺寸",
+        "按选择顺序尝试，默认原图",
+        Multiple(&[
+            ("orig", "原图"),
+            ("4096x4096", "4096"),
+            ("large", "大"),
+            ("medium", "中"),
+            ("small", "小"),
+        ]),
+        X,
+    )),
+    extra(field("cards", "卡片图片", "", TOGGLE, X)),
+    extra(requires(
+        field(
+            "cards-blacklist",
+            "排除卡片",
+            "卡片名称、域名或 名称:域名，用逗号分隔",
+            Text,
+            X,
+        ),
+        "cards",
+        &["on"],
+    )),
+    extra(field("articles", "文章", "", TOGGLE, X)),
+    extra(requires(
+        field(
+            "article_parts",
+            "文章内容",
+            "默认封面、媒体与元数据",
+            Multiple(&[
+                ("cover", "封面"),
+                ("media", "媒体"),
+                ("html", "HTML 数据"),
+                ("metadata", "元数据"),
+                ("document", "HTML 文件"),
+            ]),
+            X,
+        ),
+        "articles",
+        &["on"],
+    )),
+    extra(field("expand", "展开讨论串", "", SWITCH, X)),
+    extra(field("showmore", "展开更多", "", SWITCH, X)),
+    extra(field("showreplies", "展开回复", "", SWITCH, X)),
+    extra(field("ads", "广告帖", "", TOGGLE, X)),
+    extra(field("twitpic", "TwitPic", "", TOGGLE, X)),
+    extra(field(
+        "unavailable",
+        "不可用媒体",
+        "",
+        Choices(&[("on", "尝试下载"), ("off", "跳过")]),
+        X,
+    )),
+    extra(field("unique", "帖子去重", "", SWITCH, X)),
+    extra(field(
+        "paw_max",
+        "提取帖子数",
+        "筛选和展开历史版本前的帖子上限",
+        Text,
+        PAW,
+    )),
+    extra(field(
+        "duplicates",
+        "保留重复项",
+        "默认忽略帖内重复文件",
+        Multiple(&[
+            ("file", "主文件"),
+            ("attachment", "附件"),
+            ("inline", "正文图片"),
+        ]),
+        PAW,
+    )),
+    extra(field("paw_expand", "补全帖子", "", SWITCH, PAW)),
+    advanced("posts", "作品序号", "例如 1-20 或 1,3,5-10"),
+    advanced("files", "文件序号", "例如 2-10 或 1:24:3，受全局上限约束"),
+    advanced("children", "子链接序号", "例如 1-5"),
+    advanced("allow", "允许的子站点", "例如 pixiv 或 pixiv:artworks"),
+    advanced("deny", "排除的子站点", "与允许的子站点二选一"),
+    advanced("post_rule", "作品条件", "例如 score >= 50"),
+    advanced(
         "file_rule",
         "文件条件",
         "例如 width >= 1920 && height >= 1080",
-        Text,
-        None,
     ),
-    field(
-        "child_rule",
-        "子链接条件",
-        "例如 category == pixiv",
-        Text,
-        None,
-    ),
+    advanced("child_rule", "子链接条件", "例如 category == pixiv"),
 ];
 
 fn list(value: &str) -> Vec<&str> {
@@ -262,6 +520,45 @@ fn comparison(input: &str) -> Check<String> {
     Ok(conditions.join(" and "))
 }
 
+fn number_condition(key: &str, value: &str) -> Check<String> {
+    let err = "筛选范围请填写非负整数";
+    let (lower, upper) = value.split_once("..").ok_or(err)?;
+    let parse = |n: &str| {
+        if n.is_empty() {
+            Ok(None)
+        } else {
+            n.parse::<u64>().map(Some).map_err(|_| err)
+        }
+    };
+    let field = format!("locals().get({})", json!(key));
+    let expr = match (parse(lower)?, parse(upper)?) {
+        (Some(min), Some(max)) if min > max => return Err("筛选下限不能超过上限"),
+        (Some(min), Some(max)) => format!("{min} <= {field} <= {max}"),
+        (Some(min), None) => format!("{field} >= {min}"),
+        (None, Some(max)) => format!("{field} <= {max}"),
+        (None, None) => return Err(err),
+    };
+    Ok(format!("{field} is not None and {expr}"))
+}
+
+// gallery-dl combines a list of filters for the same target with AND.
+fn add_filter(cfg: &mut Value, target: &str, expression: String) {
+    let slot = &mut cfg[target];
+    match slot {
+        Value::Null => *slot = Value::String(expression),
+        Value::Array(filters) => filters.push(Value::String(expression)),
+        _ => *slot = Value::Array(vec![slot.take(), Value::String(expression)]),
+    }
+}
+
+fn setting(value: &str) -> Value {
+    match value {
+        "on" | "all" => json!(true),
+        "off" => json!(false),
+        other => json!(other),
+    }
+}
+
 pub(super) fn apply(options: &Options, url: &Url, cfg: &mut Value) -> Check<()> {
     let site = site_for(url.host_str().unwrap_or_default());
     let Some(fields) = &options.author else {
@@ -278,10 +575,18 @@ pub(super) fn apply(options: &Options, url: &Url, cfg: &mut Value) -> Check<()> 
     if fields.contains_key("allow") && fields.contains_key("deny") {
         return Err("允许和排除子站点只能选择一种");
     }
+    let selected = |key: &str, values: &[&str]| {
+        fields
+            .get(key)
+            .is_some_and(|s| list(s).iter().any(|item| values.contains(item)))
+    };
+    if selected("art_kind", &["ugoira"]) && selected("animation", &["off"]) {
+        return Err("已选择动图，请取消排除动图或调整作品类别");
+    }
     for (key, v) in fields {
         let f = FIELDS
             .iter()
-            .find(|f| f.key == key && (f.site.is_none() || f.site == site))
+            .find(|f| f.key == key && f.available(site, selected))
             .ok_or("当前站点不支持这个条件")?;
         let items = list(v);
         if items.is_empty() || v.len() > 2048 || v.contains(char::is_control) {
@@ -289,9 +594,21 @@ pub(super) fn apply(options: &Options, url: &Url, cfg: &mut Value) -> Check<()> 
         }
         if let Choices(choices) | Multiple(choices) = f.control
             && (items.iter().any(|i| !choices.iter().any(|c| c.0 == *i))
-                || matches!(f.control, Choices(_)) && items.len() != 1)
+                || matches!(f.control, Choices(_)) && !choices.iter().any(|c| c.0 == v))
         {
             return Err("无效的站点选项");
+        }
+        if f.control == NumberRange {
+            let (target, name) = match f.key {
+                "x_width" => ("file-filter", "width"),
+                "x_height" => ("file-filter", "height"),
+                "duration" | "bitrate" => ("file-filter", f.key),
+                "pixiv_width" => ("post-filter", "width"),
+                "pixiv_height" => ("post-filter", "height"),
+                _ => ("post-filter", f.key),
+            };
+            add_filter(cfg, target, number_condition(name, v)?);
+            continue;
         }
         match key.as_str() {
             "from" => cfg["date-after"] = json!(boundary(v, true)?),
@@ -307,7 +624,11 @@ pub(super) fn apply(options: &Options, url: &Url, cfg: &mut Value) -> Check<()> 
                 {
                     return Err("请输入文件扩展名，例如 jpg, png");
                 }
-                cfg["file-filter"] = json!(format!("extension.lower() in {}", json!(types)));
+                add_filter(
+                    cfg,
+                    "file-filter",
+                    format!("extension.lower() in {}", json!(types)),
+                );
             }
             "tags" | "omit" if site == Some("twitter") => {
                 let matches = items
@@ -320,10 +641,11 @@ pub(super) fn apply(options: &Options, url: &Url, cfg: &mut Value) -> Check<()> 
                     })
                     .collect::<Vec<_>>()
                     .join(" or ");
-                cfg["post-filter"] = json!(format!(
-                    "{}({matches})",
-                    if key == "omit" { "not " } else { "" }
-                ));
+                add_filter(
+                    cfg,
+                    "post-filter",
+                    format!("{}({matches})", if key == "omit" { "not " } else { "" }),
+                );
             }
             "tags" => cfg["tags-whitelist"] = json!(items),
             "omit" => cfg["tags-blacklist"] = json!(items),
@@ -332,23 +654,75 @@ pub(super) fn apply(options: &Options, url: &Url, cfg: &mut Value) -> Check<()> 
             "children" => cfg["child-range"] = json!(range(v, None)?),
             "allow" => cfg["whitelist"] = json!(items),
             "deny" => cfg["blacklist"] = json!(items),
-            "collections" => cfg["extractor"]["pixiv"]["include"] = json!(items),
-            "tag_language" => cfg["extractor"]["pixiv"]["tags"] = json!(v),
-            "quotes" => cfg["extractor"]["twitter"]["quoted"] = json!(v == "on"),
-            "cards" => cfg["extractor"]["twitter"]["cards"] = json!(v == "on"),
-            "versions" => {
-                cfg["extractor"]["pawchive"]["revisions"] = match v.as_str() {
-                    "unique" => json!("unique"),
-                    "all" => json!(true),
-                    _ => json!(false),
+            "art_kind" | "rating" | "lang" => {
+                let name = if key == "art_kind" { "type" } else { key };
+                add_filter(
+                    cfg,
+                    "post-filter",
+                    format!("locals().get({}) in {}", json!(name), json!(items)),
+                );
+            }
+            "is_bookmarked" | "sensitive" => {
+                let test = match (key.as_str(), v.as_str()) {
+                    (_, "on") => "is True",
+                    ("sensitive", _) => "is not True",
+                    _ => "is False",
+                };
+                add_filter(
+                    cfg,
+                    "post-filter",
+                    format!("locals().get({}) {test}", json!(key)),
+                );
+            }
+            "pixiv_max" | "paw_max" => {
+                let n = v.parse::<u32>().map_err(|_| "提取数量请填写非负整数")?;
+                if key == "pixiv_max" {
+                    cfg["extractor"]["pixiv"]["max-posts"] = json!(n);
+                    cfg["extractor"]["pixiv-novel"]["max-posts"] = json!(n);
+                } else {
+                    cfg["extractor"]["pawchive"]["max-posts"] = json!(n);
                 }
             }
-            "animation" => cfg["extractor"]["pixiv"]["ugoira"] = json!(v == "on"),
+            "collections" => cfg["extractor"]["pixiv"]["include"] = json!(items),
+            "tag_language" => {
+                cfg["extractor"]["pixiv"]["tags"] = json!(v);
+                cfg["extractor"]["pixiv-novel"]["tags"] = json!(v);
+            }
+            "bookmark_cursor" => {
+                if !v.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err("收藏起点请填写数字 ID");
+                }
+                cfg["extractor"]["pixiv"]["favorite"]["cursor"] = json!(v);
+            }
+            "covers" | "embeds" => cfg["extractor"]["pixiv-novel"][key] = setting(v),
+            "animation" => cfg["extractor"]["pixiv"]["ugoira"] = setting(v),
+            "sanity" => cfg["extractor"]["pixiv"]["sanity"] = setting(v),
             "timeline" => cfg["extractor"]["twitter"]["include"] = json!(items),
-            "reposts" => cfg["extractor"]["twitter"]["retweets"] = json!(v == "on"),
-            "responses" => cfg["extractor"]["twitter"]["replies"] = json!(v == "on"),
-            "movies" => cfg["extractor"]["twitter"]["videos"] = json!(v == "on"),
+            "reposts" => cfg["extractor"]["twitter"]["retweets"] = setting(v),
+            "responses" => cfg["extractor"]["twitter"]["replies"] = setting(v),
+            "movies" => cfg["extractor"]["twitter"]["videos"] = setting(v),
+            "quotes" => cfg["extractor"]["twitter"]["quoted"] = setting(v),
+            "x_previews" => cfg["extractor"]["twitter"]["previews"] = setting(v),
+            "size" | "cards-blacklist" => cfg["extractor"]["twitter"][key] = json!(items),
+            "articles" => {
+                cfg["extractor"]["twitter"]["articles"] = match fields.get("article_parts") {
+                    Some(parts) => json!(list(parts)),
+                    None => setting(v),
+                };
+            }
+            "article_parts" => (),
+            "cards" | "quoted-expand" | "pinned" | "expand" | "showmore" | "showreplies"
+            | "ads" | "twitpic" | "unavailable" | "unique" => {
+                cfg["extractor"]["twitter"][key] = setting(v)
+            }
             "assets" => cfg["extractor"]["pawchive"]["files"] = json!(items),
+            "versions" => cfg["extractor"]["pawchive"]["revisions"] = setting(v),
+            "paw_previews" => cfg["extractor"]["pawchive"]["previews"] = setting(v),
+            "paw_expand" => cfg["extractor"]["pawchive"]["expand"] = setting(v),
+            "duplicates" => cfg["extractor"]["pawchive"]["duplicates"] = json!(items),
+            "original" | "deferred" | "order-revisions" => {
+                cfg["extractor"]["pawchive"][key] = setting(v)
+            }
             "post_rule" | "file_rule" | "child_rule" => (),
             _ => return Err("未知筛选条件"),
         }
@@ -359,11 +733,7 @@ pub(super) fn apply(options: &Options, url: &Url, cfg: &mut Value) -> Check<()> 
         ("child_rule", "child-filter"),
     ] {
         if let Some(v) = fields.get(k) {
-            let expr = comparison(v)?;
-            cfg[target] = match cfg[target].as_str() {
-                Some(existing) => json!([existing, expr]),
-                None => json!(expr),
-            };
+            add_filter(cfg, target, comparison(v)?);
         }
     }
     Ok(())
@@ -447,6 +817,155 @@ mod tests {
         assert!(config(pixiv, &[("from", "2023-02-29")]).is_err());
         assert!(config(pixiv, &[("from", "2024-03-02"), ("until", "2024-03-01")]).is_err());
         assert!(config(pixiv, &[("from", "2024-03-01"), ("until", "2024-03-01")]).is_ok());
+    }
+
+    #[test]
+    fn twitter_combines_engagement_hashtags_and_file_filters_without_overwriting() {
+        let cfg = config(
+            "https://mobile.x.com/artist",
+            &[
+                ("favorite_count", "100..200"),
+                ("reply_count", "..5"),
+                ("tags", "#sky"),
+                ("post_rule", "lang == ja"),
+                ("types", "JPG，.mp4"),
+                ("x_width", "1280.."),
+                ("file_rule", "height >= 720"),
+                ("responses", "self"),
+                ("reposts", "original"),
+                ("quotes", "on"),
+                ("quoted-expand", "off"),
+                ("articles", "on"),
+                ("article_parts", "cover,document"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            cfg["post-filter"],
+            json!([
+                r#"locals().get("favorite_count") is not None and 100 <= locals().get("favorite_count") <= 200"#,
+                r#"locals().get("reply_count") is not None and locals().get("reply_count") <= 5"#,
+                r#"("sky" in (locals().get('hashtags') or []))"#,
+                r#"(locals()["lang"] == "ja")"#,
+            ])
+        );
+        assert_eq!(
+            cfg["file-filter"],
+            json!([
+                r#"extension.lower() in ["jpg","mp4"]"#,
+                r#"locals().get("width") is not None and locals().get("width") >= 1280"#,
+                r#"(locals()["height"] >= 720)"#,
+            ])
+        );
+        assert_eq!(
+            cfg["extractor"]["twitter"],
+            json!({
+                "replies": "self", "retweets": "original", "quoted": true, "quoted-expand": false,
+                "articles": ["cover", "document"]
+            })
+        );
+    }
+
+    #[test]
+    fn pixiv_filters_use_bookmarks_and_keep_novel_options_in_their_category() {
+        let cfg = config(
+            "https://www.pixiv.net/users/42",
+            &[
+                ("collections", "artworks,novel-user"),
+                ("total_bookmarks", "0.."),
+                ("total_view", "500.."),
+                ("total_comments", "..10"),
+                ("animation", "original"),
+                ("tag_language", "translated"),
+                ("covers", "on"),
+                ("pixiv_max", "42"),
+            ],
+        )
+        .unwrap();
+        let post = cfg["post-filter"].as_array().unwrap();
+        assert_eq!(post.len(), 3);
+        assert!(
+            post[0]
+                .as_str()
+                .unwrap()
+                .contains(r#"get("total_bookmarks") >= 0"#)
+        );
+        assert!(
+            post[1]
+                .as_str()
+                .unwrap()
+                .contains(r#"get("total_comments") <= 10"#)
+        );
+        assert!(
+            post[2]
+                .as_str()
+                .unwrap()
+                .contains(r#"get("total_view") >= 500"#)
+        );
+        assert_eq!(cfg["extractor"]["pixiv"]["ugoira"], "original");
+        assert_eq!(
+            cfg["extractor"]["pixiv-novel"],
+            json!({
+                "covers": true, "max-posts": 42, "tags": "translated"
+            })
+        );
+    }
+
+    #[test]
+    fn pawchive_keeps_distinct_file_and_duplicate_keys_and_custom_extensions() {
+        let cfg = config(
+            "https://pawchive.st/service/user/42",
+            &[
+                ("types", "7Z, .psd, .flac"),
+                ("versions", "unique"),
+                ("order-revisions", "asc"),
+                ("deferred", "only"),
+                ("assets", "attachments,file"),
+                ("duplicates", "attachment"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            cfg["file-filter"],
+            r#"extension.lower() in ["7z","psd","flac"]"#
+        );
+        assert_eq!(
+            cfg["extractor"]["pawchive"],
+            json!({
+                "revisions": "unique", "order-revisions": "asc", "deferred": "only",
+                "files": ["attachments", "file"], "duplicates": ["attachment"]
+            })
+        );
+    }
+
+    #[test]
+    fn reject_invalid_bounds_unavailable_controls_and_incompatible_choices() {
+        let pixiv = "https://www.pixiv.net/users/42";
+        let x = "https://twitter.com/artist";
+        for bad in [
+            "..",
+            "5..4",
+            "-1..",
+            "1.2..",
+            "2..3..4",
+            "0..1 or True",
+            "0..18446744073709551616",
+        ] {
+            assert!(config(x, &[("favorite_count", bad)]).is_err(), "{bad}");
+        }
+        for (site, key, value) in [
+            (x, "total_bookmarks", "1.."),
+            (x, "responses", "yes"),
+            (x, "quoted-expand", "on"),
+            (x, "article_parts", "document"),
+            (pixiv, "favorite_count", "1.."),
+            (pixiv, "covers", "on"),
+            (pixiv, "pixiv_max", "-2"),
+            ("https://example.org/artist", "view_count", "1.."),
+        ] {
+            assert!(config(site, &[(key, value)]).is_err(), "{key}");
+        }
+        assert!(config(pixiv, &[("animation", "off"), ("art_kind", "ugoira")]).is_err());
     }
 
     #[test]

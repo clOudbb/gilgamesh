@@ -86,6 +86,7 @@ pub struct Site {
     pub key: &'static str,
     pub name: &'static str,
     pub hint: &'static str,
+    pub filter_hint: &'static str,
     pub cookies: bool,
 }
 #[derive(Clone, Copy)]
@@ -103,10 +104,15 @@ pub struct NumberField {
     pub min: u32,
     pub max: u32,
 }
+pub type FormatGroup = (&'static str, &'static [&'static str]);
+
 #[derive(Clone, Copy, PartialEq)]
 pub enum Control {
     Date,
     Text,
+    Tags,
+    NumberRange,
+    Formats(&'static [FormatGroup]),
     Choices(&'static [(&'static str, &'static str)]),
     Multiple(&'static [(&'static str, &'static str)]),
 }
@@ -116,6 +122,20 @@ pub struct FilterField {
     pub label: &'static str,
     pub hint: &'static str,
     pub site: Option<&'static str>,
+    pub group: &'static str,
+    pub requires: Option<(&'static str, &'static [&'static str])>,
+}
+impl FilterField {
+    pub fn available(
+        &self,
+        site: Option<&str>,
+        selected: impl FnOnce(&str, &[&str]) -> bool,
+    ) -> bool {
+        (self.site.is_none() || self.site == site)
+            && self
+                .requires
+                .is_none_or(|(key, values)| selected(key, values))
+    }
 }
 pub struct Descriptor {
     pub bundled_version: &'static str,
@@ -199,6 +219,7 @@ impl Report {
 pub trait EnginePort: Send + Sync {
     fn describe(&self) -> Descriptor;
     fn site(&self, url: &Url) -> Option<&'static str>;
+    fn account_required(&self, url: &Url) -> bool;
     fn prepare_source(&self, url: &mut Url, author: bool) -> Check<()>;
     fn validate_limits(&self, values: &BTreeMap<String, u32>) -> Check<()>;
     fn validate(&self, plan: &Plan, url: &Url) -> Check<()>;
