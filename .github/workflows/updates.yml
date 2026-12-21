@@ -2,6 +2,15 @@ name: Prepare desktop update
 
 on:
   workflow_dispatch:
+    inputs:
+      mode:
+        description: Check upstream releases, or build only the reviewed pins at this ref
+        type: choice
+        required: true
+        default: check
+        options:
+          - check
+          - build-pinned
 
 permissions:
   contents: read
@@ -14,7 +23,19 @@ env:
   GILGAMESH_UPDATE_PUBLIC_KEY: ${{ vars.GILGAMESH_UPDATE_PUBLIC_KEY }}
 
 jobs:
+  engines:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Report stable engine releases without changing pins
+        shell: bash
+        run: python3 scripts/check_engines.py >> "$GITHUB_STEP_SUMMARY"
+
   packages:
+    needs: engines
+    if: inputs.mode == 'build-pinned'
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
@@ -46,7 +67,7 @@ jobs:
           rustup toolchain install stable --profile minimal --component rustfmt --component clippy
           sh scripts/check.sh
           "$PYTHON" -m pip install -r scripts/requirements-build.txt
-          "$PYTHON" scripts/test_updates.py
+          "$PYTHON" -m unittest discover -s scripts
           "$PYTHON" scripts/package.py --updates --output dist
       - name: Exercise Windows per-user installation on the clean runner
         if: runner.os == 'Windows'
@@ -60,11 +81,13 @@ jobs:
             $p = Start-Process $setup -ArgumentList '/S' -Wait -PassThru
             if ($p.ExitCode -ne 0) { throw "Installer failed" }
             Get-Item "$app\Gilgamesh.exe", "$app\WinSparkle.dll"
-            & "$app\engine\gallery-dl.exe" --config-ignore --version
+            & $env:PYTHON scripts/check_engines.py --verify-installed "$app"
             if ($LASTEXITCODE -ne 0) { throw "Bundled engine failed" }
           }
           Expand-Archive -Path (Get-Item dist/*.zip).FullName -DestinationPath portable
           Get-Item portable/Gilgamesh/Gilgamesh.exe
+          & $env:PYTHON scripts/check_engines.py --verify-installed portable/Gilgamesh
+          if ($LASTEXITCODE -ne 0) { throw "Portable engine failed" }
           if (Test-Path portable/Gilgamesh/WinSparkle.dll) { throw "Unexpected DLL" }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -74,7 +97,7 @@ jobs:
 
   draft:
     needs: packages
-    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
+    if: inputs.mode == 'build-pinned' && github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
     environment: desktop-release
     permissions:
       contents: write

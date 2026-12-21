@@ -46,7 +46,7 @@ const PAW: Option<&str> = Some("pawchive");
 const TOGGLE: Control = Choices(&[("on", "包含"), ("off", "排除")]);
 const SWITCH: Control = Choices(&[("on", "开启"), ("off", "关闭")]);
 const NOVELS: &[&str] = &["novel-user", "novel-bookmark"];
-// gallery-dl 1.32.20 util.EXTS_* plus the text formats emitted by Pixiv and X.
+// gallery-dl util.EXTS_* plus the text formats emitted by Pixiv and X.
 // These are shortcuts, not a whitelist of what extractors can download.
 const FORMATS: Control = Formats(&[
     (
@@ -561,6 +561,11 @@ fn setting(value: &str) -> Value {
 
 pub(super) fn apply(options: &Options, url: &Url, cfg: &mut Value) -> Check<()> {
     let site = site_for(url.host_str().unwrap_or_default());
+    // The profile extractor used posts before saved tasks had author options.
+    // Explicit timeline selections below override this default.
+    if site == Some("twitter") {
+        cfg["extractor"]["twitter"]["include"] = json!(["tweets"]);
+    }
     let Some(fields) = &options.author else {
         return Ok(());
     };
@@ -820,6 +825,37 @@ mod tests {
     }
 
     #[test]
+    fn legacy_twitter_profiles_without_author_options_still_fetch_posts() {
+        let options: Options =
+            serde_json::from_value(json!({"fresh":false, "numbers":{}})).unwrap();
+        let mut cfg = json!({});
+        apply(
+            &options,
+            &Url::parse("https://x.com/artist").unwrap(),
+            &mut cfg,
+        )
+        .unwrap();
+        assert_eq!(cfg["extractor"]["twitter"]["include"], json!(["tweets"]));
+    }
+
+    #[test]
+    fn twitter_author_sources_survive_upstream_default_changes() {
+        let profile = "https://x.com/artist";
+        let defaults = config(profile, &[]).unwrap();
+        assert_eq!(
+            defaults["extractor"]["twitter"]["include"],
+            json!(["tweets"])
+        );
+        let explicit = config(profile, &[("timeline", "media,replies,reposts")]).unwrap();
+        assert_eq!(
+            explicit["extractor"]["twitter"]["include"],
+            json!(["media", "replies", "reposts"])
+        );
+        let other = config("https://www.pixiv.net/users/42", &[]).unwrap();
+        assert!(other["extractor"]["twitter"].is_null());
+    }
+
+    #[test]
     fn twitter_combines_engagement_hashtags_and_file_filters_without_overwriting() {
         let cfg = config(
             "https://mobile.x.com/artist",
@@ -860,6 +896,7 @@ mod tests {
         assert_eq!(
             cfg["extractor"]["twitter"],
             json!({
+                "include": ["tweets"],
                 "replies": "self", "retweets": "original", "quoted": true, "quoted-expand": false,
                 "articles": ["cover", "document"]
             })

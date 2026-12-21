@@ -13,7 +13,7 @@ use std::{
 };
 use url::Url;
 
-const VERSION: &str = "1.32.20";
+const VERSION: &str = env!("GALLERY_DL_VERSION");
 const SITES: &[Site] = &[
     Site {
         key: "pixiv",
@@ -178,12 +178,12 @@ fn check_archive(path: &Path) -> Check<()> {
         _ => Err(msg),
     }
 }
-pub struct Gallery {
+pub(super) struct Gallery {
     bin: PathBuf,
     data: PathBuf,
 }
 impl Gallery {
-    pub fn new(data: PathBuf) -> Self {
+    pub(super) fn new(data: PathBuf) -> Self {
         let exe = format!("gallery-dl{}", env::consts::EXE_SUFFIX);
         let bin = env::var_os("GILGAMESH_GALLERY_DL")
             .map(PathBuf::from)
@@ -486,7 +486,11 @@ impl EnginePort for Gallery {
             .invoke(&self.data, None, "", cancel)
             .map_err(|_| "无法启动 gallery-dl，请检查内置引擎或开发环境路径")?;
         if !out.status.success() || !out.events.version {
-            return Err("需要 gallery-dl 1.32.20，请检查内置引擎版本");
+            return Err(concat!(
+                "需要 gallery-dl ",
+                env!("GALLERY_DL_VERSION"),
+                "，请检查内置引擎版本"
+            ));
         }
         Ok(VERSION.into())
     }

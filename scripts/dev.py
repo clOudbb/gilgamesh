@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 
+import engines
 import package
 import update_sdk
 from package import MAC, ROOT, run
@@ -19,25 +20,16 @@ from package import MAC, ROOT, run
 APP = ROOT / "target/desktop" / ("Gilgamesh.app" if MAC else "Gilgamesh")
 BINARY = Path("Contents/MacOS/Gilgamesh" if MAC else "Gilgamesh.exe")
 RESOURCES = Path("Contents/Resources" if MAC else ".")
-ENGINE = RESOURCES / "engine"
-CLI = ENGINE / ("gallery-dl" if MAC else "gallery-dl.exe")
 STAMP = RESOURCES / "dev-build.json"
-REQUIREMENTS = ROOT / "scripts/requirements-build.txt"
 
 
-def build_engine(destination, scratch):
+def build_engine(engine, resources, scratch):
     # Only the first build or a dependency change needs Python build tools.
-    venv = scratch / "venv"
+    venv = scratch / f"venv-{engine.NAME}"
     run(sys.executable, "-m", "venv", venv)
     python = venv / ("bin/python" if MAC else "Scripts/python.exe")
-    run(python, "-m", "pip", "install", "--disable-pip-version-check", "-r", REQUIREMENTS)
-    package.freeze_engine(destination, python)
-
-
-def check_engine(app):
-    version = subprocess.check_output([app / CLI, "--config-ignore", "--version"], text=True)
-    if version.strip() != package.VERSION:
-        raise SystemExit(f"Expected gallery-dl {package.VERSION}, found {version.strip()}.")
+    run(python, "-m", "pip", "install", "--disable-pip-version-check", "-r", engine.REQUIREMENTS)
+    engine.freeze(resources, python)
 
 
 def publish(staged):
@@ -64,14 +56,22 @@ def build():
     with source.open("rb") as binary:
         digest = hashlib.file_digest(binary, "sha256")
     digest.update(info)
-    stamp = {"app": digest.hexdigest(), "engine": hashlib.sha256(REQUIREMENTS.read_bytes()).hexdigest()}
+    fingerprints = {
+        engine.NAME: hashlib.sha256(engine.REQUIREMENTS.read_bytes() + Path(engine.__file__).read_bytes()).hexdigest()
+        for engine in engines.BUNDLED
+    }
+    stamp = {"app": digest.hexdigest(), "engines": fingerprints}
     try:
         current = json.loads((APP / STAMP).read_bytes())
     except (FileNotFoundError, ValueError):
         current = {}
-    reuse_engine = (isinstance(current, dict) and current.get("engine") == stamp["engine"]
-                    and (APP / CLI).is_file() and os.access(APP / CLI, os.X_OK))
-    if (reuse_engine and current == stamp and (APP / BINARY).is_file()
+    cached = current.get("engines") if isinstance(current, dict) else None
+    reusable = {
+        engine.NAME for engine in engines.BUNDLED
+        if isinstance(cached, dict) and cached.get(engine.NAME) == fingerprints[engine.NAME]
+        and (APP / RESOURCES / engine.CLI).is_file() and os.access(APP / RESOURCES / engine.CLI, os.X_OK)
+    }
+    if (len(reusable) == len(engines.BUNDLED) and current == stamp and (APP / BINARY).is_file()
             and os.access(APP / BINARY, os.X_OK) and (not MAC or (APP / "Contents/Info.plist").is_file())):
         return
 
@@ -83,11 +83,13 @@ def build():
         shutil.copy2(source, staged / BINARY)
         if MAC:
             (staged / "Contents/Info.plist").write_bytes(info)
-        if reuse_engine:
-            shutil.copytree(APP / ENGINE, staged / ENGINE, symlinks=True)
-        else:
-            build_engine(staged / ENGINE, scratch)
-        check_engine(staged)
+        resources = staged / RESOURCES
+        for engine in engines.BUNDLED:
+            if engine.NAME in reusable:
+                shutil.copytree(APP / RESOURCES / engine.DIRECTORY, resources / engine.DIRECTORY, symlinks=True)
+            else:
+                build_engine(engine, resources, scratch)
+        engines.verify(resources)
         (staged / STAMP).write_text(json.dumps(stamp), encoding="utf-8")
         if MAC:
             package.sign_mac_app(staged)
@@ -117,5 +119,5 @@ if __name__ == "__main__":
         main()
     except subprocess.CalledProcessError as error:
         raise SystemExit(error.returncode) from error
-    except OSError as error:
+    except (OSError, ValueError) as error:
         raise SystemExit(str(error)) from error

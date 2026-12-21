@@ -9,6 +9,7 @@ from unittest.mock import patch
 import xml.etree.ElementTree as ET
 
 import appcast
+import engines
 import update_sdk as sdk
 
 
@@ -37,6 +38,9 @@ class ReleaseTests(unittest.TestCase):
             for mac in (True, False):
                 sdk.write_manifest(folder, "fixture", mac)
             appcast.validate_builds(folder, "fixture")
+            with patch.object(engines, "versions", return_value={"gallery-dl": "0.0.1"}):
+                with self.assertRaises(ValueError):
+                    appcast.validate_builds(folder, "fixture")
             with self.assertRaises(ValueError):
                 appcast.validate_builds(folder, "other public key")
             with patch.object(sdk, "VERSION", "0.0.9"):
