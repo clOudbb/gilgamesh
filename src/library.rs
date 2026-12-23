@@ -1,3 +1,4 @@
+pub mod repair;
 use std::{
     fs, io,
     path::{Path, PathBuf},
@@ -63,6 +64,21 @@ pub fn scan(root: &Path) -> io::Result<Library> {
 }
 
 pub fn browse(root: &Path, private: &Path) -> io::Result<Library> {
+    let mut library = walk(root, private, |_, _| true, || false)?;
+    for entry in &mut library.items {
+        entry.dimensions = image::image_dimensions(&entry.path)
+            .ok()
+            .filter(|(w, h)| *w > 0 && *h > 0);
+    }
+    Ok(library)
+}
+
+fn walk(
+    root: &Path,
+    private: &Path,
+    include: impl Fn(&Path, &fs::Metadata) -> bool,
+    cancelled: impl Fn() -> bool,
+) -> io::Result<Library> {
     validate_folder(root, private)?;
     let private = private.canonicalize()?;
     let base = root.canonicalize()?;
@@ -71,6 +87,9 @@ pub fn browse(root: &Path, private: &Path) -> io::Result<Library> {
     let mut pending = vec![fs::read_dir(root)?];
     while let Some(directory) = pending.pop() {
         for result in directory {
+            if cancelled() {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
             let Ok(file) = result else {
                 library.unreadable += 1;
                 continue;
@@ -88,7 +107,14 @@ pub fn browse(root: &Path, private: &Path) -> io::Result<Library> {
                 continue;
             };
             let path = file.path();
-            if excluded.as_ref() == Some(&path) {
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                if meta.is_dir() && meta.file_attributes() & 0x400 != 0 {
+                    continue;
+                }
+            }
+            if excluded.as_ref() == Some(&path) || !include(&path, &meta) {
                 continue;
             }
             if meta.is_dir() {
@@ -97,14 +123,11 @@ pub fn browse(root: &Path, private: &Path) -> io::Result<Library> {
                     Err(_) => library.unreadable += 1,
                 }
             } else if meta.is_file() {
-                let dimensions = image::image_dimensions(&path)
-                    .ok()
-                    .filter(|(w, h)| *w > 0 && *h > 0);
                 library.items.push(Entry {
                     path,
                     size: meta.len(),
                     modified: meta.modified().ok(),
-                    dimensions,
+                    dimensions: None,
                 });
             }
         }

@@ -11,7 +11,17 @@ pub(super) fn library_menu(
     move |menu, _, _| {
         let key = key.clone();
         let view = view.clone();
+        let target = key.clone();
+        let owner = view.clone();
         menu.item(
+            PopupMenuItem::new("校准文件格式…")
+                .icon(icon("scan"))
+                .on_click(move |_, win, cx| {
+                    let _ = owner.update(cx, |s, cx| s.begin_repair(target.clone(), None, win, cx));
+                }),
+        )
+        .separator()
+        .item(
             PopupMenuItem::new("删除库")
                 .icon(icon("trash"))
                 .on_click(move |_, win, cx| {
@@ -66,6 +76,16 @@ pub(super) fn file_menu(
         cx.reveal_path(&s.library.items[i].path)
     }))
     .separator()
+    .item(item("校准文件格式…", "scan", |s, i, win, cx| {
+        let key =
+            s.db.data
+                .selected
+                .map(LibraryKey::Remote)
+                .or_else(|| s.db.data.folder.clone().map(LibraryKey::Local));
+        if let Some(key) = key {
+            s.begin_repair(key, Some(s.library.items[i].clone()), win, cx);
+        }
+    }))
     .item(item("重命名", "pencil", |s, _, win, cx| {
         s.rename(win, cx)
     }))
@@ -81,6 +101,7 @@ pub(super) fn file_menu(
 }
 
 pub(super) enum Dialog {
+    Repair(Box<repair::Repair>),
     Rename(Entry, Entity<InputState>),
     Delete(Entry),
     RemoveLibrary {
@@ -126,9 +147,7 @@ impl Desktop {
         let key = e.keystroke.key.as_str();
         if self.dialog.is_some() {
             if key == "escape" {
-                self.dialog = None;
-                win.focus(&self.focus, cx);
-                cx.notify();
+                self.dismiss_dialog(win, cx);
             }
             return;
         }
@@ -419,6 +438,7 @@ impl Desktop {
         win.focus(&self.focus, cx);
         self.notice = None;
         match &dialog {
+            Dialog::Repair(_) => return,
             Dialog::Conflict { target, checked } => {
                 if *checked && let Ok(stamp) = &target.replace {
                     self.join_queue(Some(stamp), win, cx);
@@ -500,6 +520,7 @@ impl Desktop {
                 }))
         };
         let (title_text, body, accept) = match d {
+            Dialog::Repair(state) => return self.repair_modal(state, cx),
             Dialog::Rename(_, field) => (
                 "重命名文件",
                 Input::new(field).into_any_element(),

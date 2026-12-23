@@ -57,7 +57,8 @@ def notices(dest):
     shutil.copy2(ROOT / "scripts/LICENSE-Radix-Colors", dest)
     shutil.copy2(__file__, dest)
     shutil.copy2(ROOT / "scripts/update_sdk.py", dest)
-    shutil.copy2(ROOT / "scripts/requirements-build.txt", dest)
+    for name in ("Backends.toml", "Backends.lock", "scripts/backends.py", "scripts/requirements-build.txt"):
+        shutil.copy2(ROOT / name, dest)
     engines.copy_sources(ROOT / "scripts/engines", dest / "engines")
     for engine in engines.BUNDLED:
         engine.notices(dest)

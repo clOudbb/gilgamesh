@@ -28,7 +28,8 @@ def build_engine(engine, resources, scratch):
     venv = scratch / f"venv-{engine.NAME}"
     run(sys.executable, "-m", "venv", venv)
     python = venv / ("bin/python" if MAC else "Scripts/python.exe")
-    run(python, "-m", "pip", "install", "--disable-pip-version-check", "-r", engine.REQUIREMENTS)
+    run(python, "-m", "pip", "install", "--disable-pip-version-check",
+        f"{engine.NAME}=={engine.version()}", "-r", engine.REQUIREMENTS)
     engine.freeze(resources, python)
 
 
@@ -57,7 +58,8 @@ def build():
         digest = hashlib.file_digest(binary, "sha256")
     digest.update(info)
     fingerprints = {
-        engine.NAME: hashlib.sha256(engine.REQUIREMENTS.read_bytes() + Path(engine.__file__).read_bytes()).hexdigest()
+        engine.NAME: hashlib.sha256(engine.version().encode() + engine.REQUIREMENTS.read_bytes()
+                                   + Path(engine.__file__).read_bytes()).hexdigest()
         for engine in engines.BUNDLED
     }
     stamp = {"app": digest.hexdigest(), "engines": fingerprints}

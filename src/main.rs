@@ -3,6 +3,7 @@
 mod core;
 mod engines;
 mod library;
+mod magika;
 mod store;
 mod ui;
 mod update;

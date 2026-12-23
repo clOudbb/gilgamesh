@@ -31,3 +31,4 @@ unimplemented = "deny"
 
 [build-dependencies]
 cc = "1"
+toml = { version = "1", default-features = false, features = ["parse", "std"] }

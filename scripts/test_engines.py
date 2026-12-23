@@ -36,17 +36,10 @@ class BundleTests(unittest.TestCase):
             first.assert_called_once_with(resources)
             other.verify.assert_called_once_with(resources)
 
-    def test_invalid_or_ambiguous_pin_is_rejected(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "requirements.txt"
-            with patch.object(gallery_dl, "REQUIREMENTS", path):
-                for contents in ("requests==2.0", "gallery-dl>=1", "gallery-dl==1.2rc1",
-                                 "gallery-dl==1.2.3\ngallery-dl==1.2.4"):
-                    path.write_text(contents)
-                    with self.subTest(contents=contents), self.assertRaises(ValueError):
-                        gallery_dl.version()
-                path.write_text("gallery-dl==1.40.2\nrequests==2.0\n")
-                self.assertEqual(engines.versions()["gallery-dl"], "1.40.2")
+    def test_bundled_version_comes_from_the_lock(self):
+        with patch("backends.check", return_value={"gallery-dl": {"version": "1.40.2"}}):
+            self.assertEqual(engines.versions()["gallery-dl"], "1.40.2")
+        self.assertNotIn("gallery-dl", gallery_dl.REQUIREMENTS.read_text())
 
     def test_installed_binary_must_match_the_pin_exactly(self):
         with patch("subprocess.check_output", return_value="0.0.0\n") as probe:

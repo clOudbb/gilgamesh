@@ -28,7 +28,7 @@ cargo build --workspace --all-targets --all-features --locked
 ./scripts/run.sh --path
 ```
 
-每次启动前运行 Cargo 的 dev 构建。首次构建或[引擎依赖清单](engines/gallery_dl/requirements.txt)、构建模块改变时，脚本在临时虚拟环境中安装依赖并用 PyInstaller 生成 gallery-dl。只改 Rust 时复用已有引擎，构建产物没变则直接启动。开发版不加载 Sparkle 或 WinSparkle。
+每次启动前运行 Cargo 的 dev 构建。首次构建或[后端版本](../Backends.toml)、[Python 依赖清单](engines/gallery_dl/requirements.txt)、构建模块改变时，脚本在临时虚拟环境中安装依赖并用 PyInstaller 生成 gallery-dl。只改 Rust 时复用已有引擎，构建产物没变则直接启动。开发版不加载 Sparkle 或 WinSparkle。
 
 macOS 应用位于 `target/desktop/Gilgamesh.app`，Windows 可执行文件位于 `target/desktop/Gilgamesh/Gilgamesh.exe`。先退出运行中的旧实例，再启动新版本。编译或组装失败会保留上一份应用，并停止启动。开发版和发行版默认使用相同的应用数据目录，可通过 `GILGAMESH_DATA_DIR` 指定独立的绝对路径。
 
@@ -36,15 +36,17 @@ macOS 应用位于 `target/desktop/Gilgamesh.app`，Windows 可执行文件位�
 
 ## 下载引擎版本检查
 
+在根目录编辑 [Backends.toml](../Backends.toml) 的精确版本，运行 `python3 scripts/backends.py lock`。工具从 Google 官方 Release 获取两端的 Magika，校对发布摘要并生成归档及可执行文件的 SHA-256。核对来源、版本和摘要后一起提交清单与 [Backends.lock](../Backends.lock)。Magika 允许固定到指定的 2.x RC，交付前在双端验证 CLI。运行 `python3 scripts/backends.py check` 离线检查一致性，常规构建不会联网刷新锁文件。Rust 构建只内嵌目标平台的安装信息，开发与发行脚本根据同一把锁安装 gallery-dl 和独立固定的 Python 依赖。
+
 打标签前在准备发布的分支运行 [Prepare desktop update](../.github/workflows/updates.yml)，默认模式 `check` 只把报告写入运行摘要。也可以随时在本地运行 `python3 scripts/check_engines.py`，Windows 用 `py -3 scripts/check_engines.py`。查询只需要 Python 标准库。
 
 报告遍历[随应用交付的引擎](engines/__init__.py)。gallery-dl 以 PyPI 有未撤回文件的三段数字正式版为准，按数字比较版本。报告从最近 30 条 GitHub 发布记录中摘选变更，按关键词提示复测范围。完整变更请打开各版本链接核对。查不到上游时显示 `Check failed`，缺少说明时显示 `Notes unavailable`。均可重试或保留已锁定版本。无效的本地版本声明会阻止构建。
 
 1. **保持版本**。选择 `build-pinned` 即可验证当前提交。每次构建前都会重新生成报告。发现新版也不会改写文件或安装候选版本。
-2. **选择升级**。逐个检查相关的站点、授权、默认值和归档变更，修改对应引擎的精确版本。gallery-dl 只需改[此处的版本声明](engines/gallery_dl/requirements.txt)。[Rust 构建](../build.rs)、开发版、发行包和报告都读取这一行。外部调试 CLI 也必须匹配。配置修订与依赖版本分别管理。
+2. **选择升级**。逐个检查相关的站点、授权、默认值和归档变更，修改对应引擎的精确版本。修改后按上面的步骤重新生成锁文件。外部调试 CLI 也必须匹配。配置修订与依赖版本分别管理。
 3. **验证决定**。运行 Rust、Python 检查和下方本机打包。提交选定的版本及必要适配，在两端通过验证后再创建标签。兼容性检查失败时先核对旧任务、同步与筛选行为，修复或保留原版本。
 
-新增引擎时在 [Rust 入口](../src/engines/mod.rs) 注册适配器，在 [Python 入口](engines/__init__.py) 登记对应模块，提供独立的版本来源、更新查询、运行目录、打包和验证逻辑。发行构建所需的 Python 清单由 [requirements-build.txt](requirements-build.txt) 引入。不要在 UI、任务核心或发版工作流里追加站点判断。
+新增引擎时在 [Rust 入口](../src/engines/mod.rs) 注册适配器，在 [Python 入口](engines/__init__.py) 登记对应模块，提供锁文件声明、更新查询、运行目录、打包和验证逻辑。发行构建所需的 Python 清单由 [requirements-build.txt](requirements-build.txt) 引入。不要在 UI、任务核心或发版工作流里追加站点判断。
 
 ## 本机发行打包与验收
 
@@ -52,7 +54,7 @@ macOS 应用位于 `target/desktop/Gilgamesh.app`，Windows 可执行文件位�
 
 ```sh
 python3 -m venv .venv
-.venv/bin/python -m pip install -r scripts/requirements-build.txt
+.venv/bin/python scripts/backends.py install
 .venv/bin/python scripts/package.py
 ```
 
@@ -60,7 +62,7 @@ Windows PowerShell 可使用以下命令。
 
 ```powershell
 py -3 -m venv .venv
-.venv\Scripts\python.exe -m pip install -r scripts/requirements-build.txt
+.venv\Scripts\python.exe scripts/backends.py install
 .venv\Scripts\python.exe scripts/package.py
 ```
 
@@ -95,3 +97,12 @@ python scripts/test_updates.py
 - 用隔离测试账号和测试签名密钥，验证真实来源下载、全新安装以及从上一版升级。检查权限拒绝、损坏包、断网、跳过和取消。确认用户关闭自动检查后不会自动发请求，手动入口仍然生效。
 - 先打开更新提示，再启动一个长任务。执行中和停止收尾时都必须拒绝安装。任务结束不会自动重启。空闲时再次操作，核对版本、设置、账号、旧队列、资源库、远端同步与 gallery-dl 去重。Windows 另验便携版与卸载。
 - 安装失败时退出应用后从可信发布页手动重新安装，保留数据目录。签名失败时先核查密钥及包，禁止关闭校验。升级涉及数据格式变化时先验证旧快照兼容性和迁移备份。当前版本只加带默认值的更新偏好，无需改写旧队列。
+
+## 识别组件验收
+
+在 macOS arm64 和 Windows x64 分别执行以下命令。在线升级测试会在临时目录从官方地址获取锁定产物并验证 CLI，导入测试额外覆盖真实错标图片、分批检测及内容保留。后者须将环境变量 `MAGIKA_TEST_ARCHIVE` 指向本平台的官方原始归档。两项均不读写用户安装状态。
+
+```sh
+cargo test --locked magika::tests::online_upgrade -- --ignored
+cargo test --locked magika::tests::official_import_and_removal -- --ignored
+```

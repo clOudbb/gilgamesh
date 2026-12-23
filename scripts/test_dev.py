@@ -53,8 +53,14 @@ class DesktopBuildTests(unittest.TestCase):
         self.assertEqual(self.freeze.call_count, 2)
         self.assertEqual(list(self.app.parent.iterdir()), [self.app])
 
+    def test_changing_locked_version_invalidates_bundled_engine(self):
+        dev.build()
+        with patch.object(gallery_dl, "version", return_value="9.0.0"):
+            dev.build()
+        self.assertEqual(self.freeze.call_count, 2)
+
     def test_changing_one_pin_reuses_the_other_engine(self):
-        other = SimpleNamespace(NAME="other", DIRECTORY=Path("other"), CLI=Path("other/tool.exe"),
+        other = SimpleNamespace(NAME="other", version=lambda: "1.0.0", DIRECTORY=Path("other"), CLI=Path("other/tool.exe"),
                                 REQUIREMENTS=self.requirements.with_name("other.txt"), __file__=__file__)
         other.REQUIREMENTS.write_bytes(b"other")
         with patch.object(dev.engines, "BUNDLED", (gallery_dl, other)):

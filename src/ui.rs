@@ -1,6 +1,8 @@
+mod components;
 mod files;
 mod formats;
 mod preview;
+mod repair;
 mod settings;
 use settings::Section;
 mod tasks;
@@ -234,6 +236,7 @@ impl Desktop {
 }
 pub struct Desktop {
     updates: crate::update::UpdateCoordinator,
+    component: components::Component,
     screen: Screen,
     engines: Arc<crate::core::Engines>,
     active: Option<crate::core::Active>,
@@ -289,6 +292,7 @@ impl Desktop {
         window.focus(&focus, cx);
         let mut app = Self {
             updates: crate::update::UpdateCoordinator::default(),
+            component: components::Component::default(),
             limits: settings::inputs(&db, &engines, window, cx),
             back_to: Screen::Library,
             settings_back: Screen::Library,
@@ -317,6 +321,7 @@ impl Desktop {
             scroll: UniformListScrollHandle::new(),
             photos: VecDeque::new(),
         };
+        app.manage(components::Action::Startup, cx);
         app.refresh(cx);
         app.advance(cx);
         // Defer native initialization until GPUI has opened the main window.
