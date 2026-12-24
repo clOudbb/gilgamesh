@@ -4,7 +4,7 @@ from importlib import metadata
 import json
 import os
 from pathlib import Path
-import re
+import backends
 import shutil
 import subprocess
 import sys
@@ -24,12 +24,7 @@ CLI = DIRECTORY / ("gallery-dl.exe" if sys.platform == "win32" else NAME)
 
 
 def version():
-    lines = REQUIREMENTS.read_text(encoding="utf-8").splitlines()
-    pins = [line.strip().removeprefix("gallery-dl==") for line in lines
-            if line.strip().startswith("gallery-dl==")]
-    if len(pins) != 1 or not re.fullmatch(r"[0-9]+[.][0-9]+[.][0-9]+", pins[0]):
-        raise ValueError(f"Expected one gallery-dl==X.Y.Z requirement in {REQUIREMENTS}")
-    return pins[0]
+    return backends.check()[NAME]["version"]
 
 
 def verify(resources):

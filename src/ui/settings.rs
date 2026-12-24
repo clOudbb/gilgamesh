@@ -7,6 +7,7 @@ pub(super) enum Section {
     Appearance,
     Downloads,
     Accounts,
+    Components,
     Updates,
 }
 
@@ -16,6 +17,7 @@ impl Section {
             Self::Appearance => "外观",
             Self::Downloads => "下载设置",
             Self::Accounts => "账号与授权",
+            Self::Components => "识别组件",
             Self::Updates => "软件更新",
         }
     }
@@ -25,6 +27,7 @@ impl Section {
             Self::Appearance => "palette",
             Self::Downloads => "download",
             Self::Accounts => "user-round",
+            Self::Components => "package",
             Self::Updates => "refresh-cw",
         }
     }
@@ -115,6 +118,7 @@ impl Desktop {
             Section::Appearance,
             Section::Downloads,
             Section::Accounts,
+            Section::Components,
             Section::Updates,
         ];
         sidebar
@@ -136,13 +140,21 @@ impl Desktop {
             .children(sections.into_iter().map(|section| {
                 let selected = section == active;
                 let label = section.title();
+                let indicator = if section == Section::Components {
+                    self.component.indicator(p)
+                } else {
+                    None
+                };
                 let contents = row()
                     .w_full()
                     .gap_3()
                     .child(glyph(section.icon(), 17.))
                     .child(label)
                     .child(div().flex_1())
-                    .when(selected, |v| v.child(glyph("check", 15.)));
+                    .when(selected && indicator.is_none(), |v| {
+                        v.child(glyph("check", 15.))
+                    })
+                    .when_some(indicator, |v, ring| v.child(ring));
                 Button::new(label)
                     .ghost()
                     .w_full()
@@ -165,6 +177,7 @@ impl Desktop {
             Section::Appearance => self.theme_settings(cx),
             Section::Downloads => self.download_settings(cx),
             Section::Accounts => self.accounts(cx),
+            Section::Components => self.component_settings(cx),
             Section::Updates => self.update_settings(cx),
         }
     }

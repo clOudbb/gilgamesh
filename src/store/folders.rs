@@ -146,6 +146,32 @@ fn resolved(path: &Path) -> PathBuf {
 }
 
 impl Store {
+    pub fn repair_scope(&self, key: &LibraryKey) -> Check<library::repair::Scope> {
+        let root = self.data.library_path(key)?;
+        let base = root.canonicalize().map_err(|_| "无法访问库目录")?;
+        let excluded: Vec<_> = self
+            .data
+            .locals
+            .iter()
+            .chain(self.data.remotes.iter().map(|r| &r.plan.folder))
+            .map(|path| resolved(path))
+            .filter(|path| path != &base && path.starts_with(&base))
+            .collect();
+        if self.data.queue.tasks.iter().any(|task| {
+            if task.state != State::Queued && !task.state.live() {
+                return false;
+            }
+            let folder = resolved(&task.plan.folder);
+            base.starts_with(&folder)
+                || (folder.starts_with(&base)
+                    && !excluded.iter().any(|child| folder.starts_with(child)))
+        }) {
+            return Err("此库有排队或运行中的下载，请先停止任务再校准");
+        }
+        library::repair::Scope::new(root, &self.root, excluded)
+            .map_err(|_| "无法校准此库，请检查目录权限和位置")
+    }
+
     // Capture the folder shown in the dialog. Check identity and ownership again on confirmation.
     pub fn folder_stamp(&self, path: &Path, except: Option<&LibraryKey>) -> Check<FolderStamp> {
         let meta = fs::symlink_metadata(path).map_err(|_| "无法访问文件夹，请检查路径和权限")?;

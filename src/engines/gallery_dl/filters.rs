@@ -46,28 +46,6 @@ const PAW: Option<&str> = Some("pawchive");
 const TOGGLE: Control = Choices(&[("on", "包含"), ("off", "排除")]);
 const SWITCH: Control = Choices(&[("on", "开启"), ("off", "关闭")]);
 const NOVELS: &[&str] = &["novel-user", "novel-bookmark"];
-// gallery-dl util.EXTS_* plus the text formats emitted by Pixiv and X.
-// These are shortcuts, not a whitelist of what extractors can download.
-const FORMATS: Control = Formats(&[
-    (
-        "图片",
-        &[
-            "jpg", "jpeg", "png", "webp", "gif", "avif", "heic", "heif", "bmp", "svg", "psd", "ico",
-        ],
-    ),
-    (
-        "视频",
-        &[
-            "mp4", "m4v", "mov", "webm", "mkv", "ogv", "flv", "avi", "wmv",
-        ],
-    ),
-    (
-        "压缩包",
-        &["zip", "rar", "7z", "tar", "gz", "bz2", "lzma", "xz"],
-    ),
-    ("文本", &["txt", "htm"]),
-]);
-
 pub(super) const FIELDS: &[FilterField] = &[
     field("from", "开始日期", "不限起始日", Date, None),
     field("until", "结束日期", "不限结束日", Date, None),
@@ -75,7 +53,7 @@ pub(super) const FIELDS: &[FilterField] = &[
         "types",
         "文件类型",
         "其他扩展名，多个用逗号分隔",
-        FORMATS,
+        Formats(crate::core::FORMATS),
         None,
     ),
     field(

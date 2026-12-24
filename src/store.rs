@@ -24,6 +24,7 @@ pub struct Data {
     pub accounts: Vec<Account>,
     pub dark: Option<bool>,
     pub recent_tags: Vec<String>,
+    pub repair_root_only: bool,
     pub preview_mode: crate::library::PreviewMode,
 }
 
@@ -204,6 +205,39 @@ mod tests {
             options: Options::default(),
             account: None,
         }
+    }
+
+    #[test]
+    fn repair_scope_respects_active_tasks_and_persists_the_scan_preference() {
+        use crate::core::State;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("state");
+        let mut db = Store::open(root.clone()).unwrap();
+        assert!(!db.data.repair_root_only);
+        db.data.repair_root_only = true;
+        db.data.select_local(dir.path().into());
+        db.enqueue(
+            download(dir.path(), "Album"),
+            vec![parse_url("https://example.test/a").unwrap()],
+            &Memory(RefCell::default()),
+            None,
+            vec![],
+        )
+        .unwrap();
+        let key = LibraryKey::Remote(db.data.selected.unwrap());
+        for state in [State::Queued, State::Running, State::Stopping] {
+            db.data.queue.tasks[0].state = state;
+            assert!(db.repair_scope(&key).is_err());
+            assert!(
+                db.repair_scope(&LibraryKey::Local(dir.path().into()))
+                    .is_ok()
+            );
+        }
+        db.data.queue.tasks[0].state = State::Ended;
+        assert!(db.repair_scope(&key).is_ok());
+        db.save().unwrap();
+        drop(db);
+        assert!(Store::open(root).unwrap().data.repair_root_only);
     }
 
     #[test]

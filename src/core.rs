@@ -106,6 +106,28 @@ pub struct NumberField {
 }
 pub type FormatGroup = (&'static str, &'static [&'static str]);
 
+// gallery-dl util.EXTS_* plus the text formats emitted by Pixiv and X.
+// These are shortcuts, not a whitelist of what extractors can download.
+pub const FORMATS: &[FormatGroup] = &[
+    (
+        "图片",
+        &[
+            "jpg", "jpeg", "png", "webp", "gif", "avif", "heic", "heif", "bmp", "svg", "psd", "ico",
+        ],
+    ),
+    (
+        "视频",
+        &[
+            "mp4", "m4v", "mov", "webm", "mkv", "ogv", "flv", "avi", "wmv",
+        ],
+    ),
+    (
+        "压缩包",
+        &["zip", "rar", "7z", "tar", "gz", "bz2", "lzma", "xz"],
+    ),
+    ("文本", &["txt", "htm"]),
+];
+
 #[derive(Clone, Copy, PartialEq)]
 pub enum Control {
     Date,

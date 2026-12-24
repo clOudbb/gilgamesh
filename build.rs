@@ -4,21 +4,51 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rustc-check-cfg=cfg(native_updates)");
     println!("cargo:rerun-if-env-changed=GILGAMESH_UPDATE_SDK");
     println!("cargo:rerun-if-changed=build.rs");
-    // The application and both packaging paths use the very same pip pin.
-    println!("cargo:rerun-if-changed=scripts/engines/gallery_dl/requirements.txt");
-    let requirements = include_str!("scripts/engines/gallery_dl/requirements.txt");
-    let mut pins = requirements
-        .lines()
-        .filter_map(|line| line.trim().strip_prefix("gallery-dl=="));
-    let version = pins.next().ok_or("Missing gallery-dl pin")?;
-    let mut parts = version.split('.');
-    if pins.next().is_some()
-        || parts.clone().count() != 3
-        || !parts.all(|part| !part.is_empty() && part.bytes().all(|c| c.is_ascii_digit()))
-    {
-        return Err("Expected one gallery-dl==X.Y.Z requirement".into());
+    println!("cargo:rerun-if-changed=Backends.toml");
+    println!("cargo:rerun-if-changed=Backends.lock");
+    let manifest = include_str!("Backends.toml").parse::<toml::Table>()?;
+    let lock = include_str!("Backends.lock").parse::<toml::Table>()?;
+    let mut declared = lock.clone();
+    let schema = declared.remove("schema");
+    if schema.and_then(|v| v.as_integer()) != Some(1) {
+        return Err("Unsupported Backends.lock schema".into());
     }
-    println!("cargo:rustc-env=GALLERY_DL_VERSION={version}");
+    let assets = declared
+        .get_mut("magika")
+        .and_then(toml::Value::as_table_mut)
+        .and_then(|table| table.remove("artifacts"))
+        .ok_or("Missing Magika artifacts")?;
+    if declared != manifest {
+        return Err("Run python3 scripts/backends.py lock after editing Backends.toml".into());
+    }
+    let version = |name: &str| {
+        lock[name]["version"]
+            .as_str()
+            .ok_or("Missing locked version")
+    };
+    println!(
+        "cargo:rustc-env=GALLERY_DL_VERSION={}",
+        version("gallery-dl")?
+    );
+    println!("cargo:rustc-env=MAGIKA_VERSION={}", version("magika")?);
+    let target = env::var("TARGET")?;
+    if let Some(artifact) = assets.get(&target) {
+        for field in ["size", "binary_size"] {
+            let value = artifact
+                .get(field)
+                .and_then(toml::Value::as_integer)
+                .filter(|&n| n > 0)
+                .ok_or("Invalid Magika size")?;
+            println!("cargo:rustc-env=MAGIKA_{}={value}", field.to_uppercase());
+        }
+        for field in ["url", "member", "sha256", "binary_sha256"] {
+            let value = artifact[field].as_str().ok_or("Invalid Magika artifact")?;
+            if value.contains(['\n', '\r']) {
+                return Err("Invalid artifact metadata".into());
+            }
+            println!("cargo:rustc-env=MAGIKA_{}={value}", field.to_uppercase());
+        }
+    }
 
     let Some(sdk) = env::var_os("GILGAMESH_UPDATE_SDK") else {
         return Ok(());
