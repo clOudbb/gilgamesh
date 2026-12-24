@@ -138,7 +138,12 @@ impl Desktop {
             }
             let (status, error) = job.await;
             let installed = view.update(cx, |s, cx| {
-                s.component.finish(op.stage(), status, error);
+                let stage = op.stage();
+                let changed = matches!(stage, Stage::Activate | Stage::Removing) && error.is_none();
+                s.component.finish(stage, status, error);
+                if changed {
+                    s.refresh(cx);
+                }
                 cx.notify();
                 matches!(s.component.feedback, Some(Feedback::Installed { .. }))
             });
@@ -196,7 +201,7 @@ impl Desktop {
         let stage = component.stage();
         let (state, action) = match component.status {
             Some(Status::Ready) => ("已安装 · 可离线使用", "重新安装"),
-            Some(Status::Mismatch) => ("版本或校验不匹配 · 已暂停识别", "更新"),
+            Some(Status::Mismatch) => ("版本或校验不匹配 · 仅使用内置识别", "更新"),
             Some(Status::Absent) => ("未安装", "下载安装"),
             None => ("暂不可用", "重试安装"),
         };
@@ -287,7 +292,7 @@ impl Desktop {
             )
             .when_some(component.panel(stage, p), |v, panel| v.child(panel))
             .child(label(
-                "在本机识别文件格式，文件不会上传。安装后随应用自动更新，卸载不影响资源库。",
+                "内置识别支持常见图片。安装后可在本机识别更多格式，文件不会上传。",
                 p,
             ))
             .when_some(magika::URL, |v, url| {
@@ -346,7 +351,7 @@ impl Component {
             Some(Feedback::Installed { fading }) => {
                 let done = panel
                     .child(track(3, false))
-                    .child(label("Magika 已安装，可以开始校准文件格式。", p));
+                    .child(label("Magika 已安装，可识别更多文件格式。", p));
                 if *fading {
                     return Some(
                         done.with_animation("magika-fade", Animation::new(FADE_TIME), |v, t| {

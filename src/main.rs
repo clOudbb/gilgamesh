@@ -5,6 +5,7 @@ mod engines;
 mod library;
 mod magika;
 mod proxy;
+mod recognition;
 mod store;
 mod ui;
 mod update;
@@ -23,6 +24,8 @@ fn main() -> Result<()> {
         .filter(|d| d.is_absolute())
         .unwrap_or(root);
     let db = store::Store::open(root.clone());
+    let magika = magika::Magika::new(&root);
+    let recognition = recognition::Service::new(move || magika.reader().ok());
     let engines = engines::bundled(root);
     gpui_kit::application()
         .with_assets(assets::AllAssets)
@@ -68,7 +71,9 @@ fn main() -> Result<()> {
             };
             match db {
                 Ok(store) => open_startup_window(options, cx, move |win, cx| {
-                    cx.new(|cx| ui::Desktop::new(store, std::sync::Arc::new(engines), win, cx))
+                    cx.new(|cx| {
+                        ui::Desktop::new(store, std::sync::Arc::new(engines), recognition, win, cx)
+                    })
                 }),
                 Err(error) => {
                     open_startup_window(options, cx, move |_, cx| cx.new(|_| StartupError(error)))

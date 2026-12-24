@@ -1,7 +1,10 @@
 pub mod repair;
+use crate::recognition::Service;
 use std::{
+    collections::HashMap,
     fs, io,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
     time::SystemTime,
 };
 
@@ -22,6 +25,7 @@ pub struct Entry {
     pub size: u64,
     pub modified: Option<SystemTime>,
     pub dimensions: Option<(u32, u32)>,
+    pub detected: Option<String>,
 }
 
 impl Entry {
@@ -45,6 +49,7 @@ impl Entry {
 pub struct Library {
     pub items: Vec<Entry>,
     pub unreadable: usize,
+    cache_key: Option<&'static str>,
 }
 
 pub fn validate_folder(root: &Path, private: &Path) -> io::Result<()> {
@@ -63,14 +68,61 @@ pub fn scan(root: &Path) -> io::Result<Library> {
     browse(root, other.path())
 }
 
-pub fn browse(root: &Path, private: &Path) -> io::Result<Library> {
-    let mut library = walk(root, private, |_, _| true, || false)?;
-    for entry in &mut library.items {
-        entry.dimensions = image::image_dimensions(&entry.path)
-            .ok()
-            .filter(|(w, h)| *w > 0 && *h > 0);
+#[cfg(test)]
+fn browse(root: &Path, private: &Path) -> io::Result<Library> {
+    Library::default().refresh(root, private, &Service::new(|| None), &false.into())
+}
+
+impl Library {
+    pub fn refresh(
+        &self,
+        root: &Path,
+        private: &Path,
+        service: &Service,
+        stop: &AtomicBool,
+    ) -> io::Result<Self> {
+        let mut library = walk(root, private, |_, _| true, || stop.load(Ordering::Relaxed))?;
+        if library.items.is_empty() {
+            return Ok(library);
+        }
+        let scan = service.start();
+        // Only reuse display metadata within one library. Repairs always read fresh evidence.
+        let mut previous = HashMap::new();
+        let key = scan.cache_key();
+        if key.is_some() && self.cache_key == key {
+            previous.extend(self.items.iter().map(|e| (&e.path, e)));
+        }
+        let mut pending = Vec::new();
+        for entry in &mut library.items {
+            if let Some(old) = previous.get(&entry.path)
+                && old.detected.is_some()
+                && entry.modified.is_some()
+                && entry.modified == old.modified
+                && entry.size == old.size
+            {
+                entry.dimensions = old.dimensions;
+                entry.detected = old.detected.clone();
+            } else {
+                pending.push(entry);
+            }
+        }
+        let paths: Vec<_> = pending.iter().map(|e| e.path.as_path()).collect();
+        let report = scan.identify(&paths, stop)?;
+        if !report.limited {
+            library.cache_key = key;
+        }
+        for (entry, result) in pending.into_iter().zip(report.files) {
+            if let Some(detection) = result {
+                entry.dimensions = detection.dimensions;
+                if !detection.extensions.is_empty() {
+                    entry.detected = Some(detection.extensions.join(" / "));
+                }
+            } else {
+                library.unreadable += 1;
+            }
+        }
+        Ok(library)
     }
-    Ok(library)
 }
 
 fn walk(
@@ -128,6 +180,7 @@ fn walk(
                     size: meta.len(),
                     modified: meta.modified().ok(),
                     dimensions: None,
+                    detected: None,
                 });
             }
         }
@@ -282,12 +335,63 @@ mod tests {
     }
 
     #[test]
+    fn refresh_reuses_unchanged_files_and_rechecks_backend_availability() -> io::Result<()> {
+        use std::sync::{Arc, atomic::AtomicUsize};
+        struct Text(Arc<AtomicUsize>, &'static str);
+        impl crate::recognition::Identifier for Text {
+            fn cache_key(&self) -> Option<&'static str> {
+                Some(self.1)
+            }
+            fn identify(&self, paths: &[&Path]) -> io::Result<Vec<Option<Vec<String>>>> {
+                self.0.fetch_add(paths.len(), Ordering::Relaxed);
+                Ok(vec![Some(vec!["txt".into()]); paths.len()])
+            }
+        }
+        let root = tempfile::tempdir()?;
+        let private = tempfile::tempdir()?;
+        let file = root.path().join("note.dat");
+        fs::write(&file, "one")?;
+        let installed = Arc::new(AtomicUsize::new(0));
+        let count = Arc::new(AtomicUsize::new(0));
+        let ready = installed.clone();
+        let calls = count.clone();
+        let service = Service::new(move || match ready.load(Ordering::Relaxed) {
+            0 => None,
+            1 => Some(Box::new(Text(calls.clone(), "v1"))),
+            _ => Some(Box::new(Text(calls.clone(), "v2"))),
+        });
+        let refresh =
+            |lib: &Library| lib.refresh(root.path(), private.path(), &service, &false.into());
+        let first = refresh(&Library::default())?;
+        assert!(first.items[0].detected.is_none());
+        installed.store(1, Ordering::Relaxed);
+        let next = refresh(&first)?;
+        assert_eq!(next.items[0].detected.as_deref(), Some("txt"));
+        let unchanged = refresh(&next)?;
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+        fs::write(root.path().join("another.dat"), "two")?;
+        let added = refresh(&unchanged)?;
+        assert_eq!(count.load(Ordering::Relaxed), 2);
+        fs::rename(file, root.path().join("note.txt"))?;
+        let renamed = refresh(&added)?;
+        assert_eq!(count.load(Ordering::Relaxed), 3);
+        installed.store(2, Ordering::Relaxed);
+        let updated = refresh(&renamed)?;
+        assert_eq!(count.load(Ordering::Relaxed), 5);
+        installed.store(0, Ordering::Relaxed);
+        let removed = refresh(&updated)?;
+        assert!(removed.items.iter().all(|e| e.detected.is_none()));
+        Ok(())
+    }
+
+    #[test]
     fn packed_rows_fit_the_viewport_and_preserve_order() {
         let items = [2., 1., 0.6, 3.5, 0.35, 1.].map(|ratio| Entry {
             path: "x.jpg".into(),
             size: 0,
             modified: None,
             dimensions: Some(((ratio * 100.) as u32, 100)),
+            detected: None,
         });
         let rows = layout(&items, &[0, 1, 2, 3, 4, 5], 460., 148.);
         let mut order = Vec::new();

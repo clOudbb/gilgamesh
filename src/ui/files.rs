@@ -370,6 +370,9 @@ impl Desktop {
                 format!("{}   ·   {}", e.extension().to_uppercase(), bytes(e.size)),
                 p,
             ))
+            .when_some(e.detected.as_deref(), |v, format| {
+                v.child(label(format!("识别格式  {}", format.to_uppercase()), p))
+            })
             .when_some(e.dimensions, |v, (w, h)| {
                 v.child(label(format!("{w} × {h} px"), p))
             })

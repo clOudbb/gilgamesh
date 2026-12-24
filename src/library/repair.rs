@@ -1,16 +1,11 @@
 use super::{Entry, Library, walk};
-use crate::core::FORMATS;
+use crate::{core::FORMATS, recognition::Service};
 use std::{
     collections::HashSet,
     fs, io,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
-
-/// A result per input, in order. None denotes a read error, empty means unknown.
-pub trait Identifier {
-    fn identify(&self, files: &[Entry]) -> io::Result<Vec<Option<Vec<String>>>>;
-}
 
 pub fn category(path: &Path) -> &'static str {
     let ext = path
@@ -118,7 +113,7 @@ impl Scope {
         &self,
         single: Option<Entry>,
         recursive: bool,
-        detector: &impl Identifier,
+        service: &Service,
         stop: &AtomicBool,
     ) -> io::Result<Plan> {
         let cancelled = || stop.load(Ordering::Relaxed);
@@ -126,7 +121,7 @@ impl Scope {
             self.verify(&file)?;
             Library {
                 items: vec![file],
-                unreadable: 0,
+                ..Library::default()
             }
         } else {
             walk(
@@ -136,47 +131,31 @@ impl Scope {
                 cancelled,
             )?
         };
+        let paths: Vec<_> = library
+            .items
+            .iter()
+            .map(|file| file.path.as_path())
+            .collect();
+        let report = service.start().identify(&paths, stop)?;
         let mut plan = Plan {
             total: library.items.len(),
             failed: library.unreadable,
+            limited: report.limited,
             ..Plan::default()
         };
-        // Bound process arguments, including long UTF-16 paths on Windows.
-        let mut files = library.items.as_slice();
-        while !files.is_empty() {
-            if cancelled() {
-                return Err(io::ErrorKind::Interrupted.into());
-            }
-            let mut budget = 24000usize;
-            let len = files
-                .iter()
-                .take(128)
-                .take_while(|entry| {
-                    budget = budget.saturating_sub(entry.path.as_os_str().len() + 3);
-                    budget > 0
-                })
-                .count()
-                .max(1);
-            let (batch, rest) = files.split_at(len);
-            files = rest;
-            let results = detector.identify(batch)?;
-            if results.len() != batch.len() {
-                return Err(io::Error::other("识别组件返回的文件数量不匹配"));
-            }
-            for (file, result) in batch.iter().zip(results) {
-                let Some(extensions) = result else {
-                    plan.failed += 1;
-                    continue;
-                };
-                if let Some((ext, selected)) = proposal(&file.path, &extensions) {
-                    plan.rows.push(Change {
-                        file: file.clone(),
-                        target: file.path.with_extension(ext),
-                        selected,
-                        result: None,
-                        conflict: false,
-                    });
-                }
+        for (file, result) in library.items.into_iter().zip(report.files) {
+            let Some(detection) = result else {
+                plan.failed += 1;
+                continue;
+            };
+            if let Some((ext, selected)) = proposal(&file.path, &detection.extensions) {
+                plan.rows.push(Change {
+                    target: file.path.with_extension(ext),
+                    file,
+                    selected,
+                    result: None,
+                    conflict: false,
+                });
             }
         }
         Ok(plan)
@@ -195,6 +174,7 @@ pub struct Change {
 pub struct Plan {
     pub rows: Vec<Change>,
     pub total: usize,
+    pub limited: bool,
     pub failed: usize,
     pub changed: usize,
 }
@@ -309,11 +289,39 @@ impl Change {
 mod tests {
     use super::*;
 
+    fn service() -> Service {
+        Service::new(|| Some(Box::new(Png)))
+    }
+
     struct Png;
-    impl Identifier for Png {
-        fn identify(&self, files: &[Entry]) -> io::Result<Vec<Option<Vec<String>>>> {
+    impl crate::recognition::Identifier for Png {
+        fn identify(&self, files: &[&Path]) -> io::Result<Vec<Option<Vec<String>>>> {
             Ok(files.iter().map(|_| Some(vec!["png".into()])).collect())
         }
+    }
+
+    #[test]
+    fn missing_backend_still_previews_image_repairs_without_changing_other_files() -> io::Result<()>
+    {
+        let root = tempfile::tempdir()?;
+        let private = tempfile::tempdir()?;
+        let scope = Scope::new(root.path(), private.path(), vec![])?;
+        let wrong = root.path().join("photo.jpg");
+        let archive = root.path().join("unrecognized.dat");
+        image::RgbImage::new(4, 3)
+            .save_with_format(&wrong, image::ImageFormat::Png)
+            .unwrap();
+        fs::write(&archive, b"PK\x03\x04")?;
+        let bytes = fs::read(&wrong)?;
+        let mut plan = scope.scan(None, true, &Service::new(|| None), &false.into())?;
+        assert!(plan.limited);
+        assert_eq!((plan.total, plan.rows.len(), plan.failed), (2, 1, 0));
+        assert_eq!(plan.rows[0].target, wrong.with_extension("png"));
+        assert!(wrong.exists());
+        plan.apply(&scope, false);
+        assert_eq!(fs::read(wrong.with_extension("png"))?, bytes);
+        assert!(archive.exists());
+        Ok(())
     }
 
     #[test]
@@ -346,7 +354,14 @@ mod tests {
         let path = dir.path().join("sample.jpg");
         fs::write(&path, "original")?;
         let file = super::super::scan(dir.path())?.items.remove(0);
-        let make_plan = || scope.scan(Some(file.clone()), false, &Png, &AtomicBool::new(false));
+        let make_plan = || {
+            scope.scan(
+                Some(file.clone()),
+                false,
+                &service(),
+                &AtomicBool::new(false),
+            )
+        };
         let mut first = make_plan()?;
         let mut second = make_plan()?;
         assert!(path.exists());
@@ -386,7 +401,7 @@ mod tests {
             &root.join("private"),
             vec![root.join("child").canonicalize()?],
         )?;
-        let scan = |recursive| scope.scan(None, recursive, &Png, &AtomicBool::new(false));
+        let scan = |recursive| scope.scan(None, recursive, &service(), &AtomicBool::new(false));
         let mut plan = scan(false)?;
         assert_eq!(plan.total, 4);
         assert_eq!(plan.conflicts(), 2);
@@ -412,7 +427,7 @@ mod tests {
         for name in ["a.jpg", "a.webp"] {
             fs::write(dir.path().join(name), name)?;
         }
-        let mut plan = scope.scan(None, true, &Png, &false.into())?;
+        let mut plan = scope.scan(None, true, &service(), &false.into())?;
         plan.rows.sort_by_key(|r| r.file.name());
         plan.rows[1].target = dir.path().join("a.jpg");
         assert_eq!(plan.conflicts(), 1);
@@ -430,7 +445,7 @@ mod tests {
         for name in ["A.jpg", "a.webp"] {
             fs::write(dir.path().join(name), name)?;
         }
-        let mut plan = scope.scan(None, true, &Png, &false.into())?;
+        let mut plan = scope.scan(None, true, &service(), &false.into())?;
         assert_eq!(plan.conflicts(), 1);
         plan.apply(&scope, true);
         assert!(

@@ -1,4 +1,4 @@
-use crate::library::{Entry, repair::Identifier};
+use crate::recognition::Identifier;
 use std::{
     fs::{self, File},
     io::{self, Read},
@@ -296,11 +296,15 @@ impl Magika {
         Ok(())
     }
 
-    pub fn reader(&self) -> io::Result<impl Identifier + use<>> {
+    pub fn reader(&self) -> io::Result<Box<dyn Identifier>> {
+        let modified = self.exe.symlink_metadata()?.modified()?;
         if self.status()? != Status::Ready {
             return Err(io::Error::other("请在设置中安装或修复识别组件"));
         }
-        Ok(Reader(self.exe.clone()))
+        Ok(Box::new(Reader {
+            exe: self.exe.clone(),
+            modified,
+        }))
     }
 
     pub fn uninstall(&self) -> io::Result<()> {
@@ -394,13 +398,28 @@ impl Magika {
     }
 }
 
-struct Reader(PathBuf);
+struct Reader {
+    exe: PathBuf,
+    modified: std::time::SystemTime,
+}
 
 impl Identifier for Reader {
-    fn identify(&self, files: &[Entry]) -> io::Result<Vec<Option<Vec<String>>>> {
-        let output = command(&self.0)
+    fn cache_key(&self) -> Option<&'static str> {
+        option_env!("MAGIKA_BINARY_SHA256")
+    }
+
+    fn identify(&self, files: &[&Path]) -> io::Result<Vec<Option<Vec<String>>>> {
+        // A scan may span many processes. Stop using a component replaced mid-scan.
+        let meta = self.exe.symlink_metadata()?;
+        if !meta.is_file()
+            || Some(meta.len()) != locked_size(option_env!("MAGIKA_BINARY_SIZE"))
+            || meta.modified()? != self.modified
+        {
+            return Err(io::Error::other("识别组件已变更"));
+        }
+        let output = command(&self.exe)
             .args(["--jsonl", "--no-dereference", "--"])
-            .args(files.iter().map(|f| &f.path))
+            .args(files)
             .output()?;
         let mut results = Vec::with_capacity(files.len());
         let protocol = || io::Error::other("Magika 返回的识别结果与文件不匹配");
@@ -411,7 +430,7 @@ impl Identifier for Reader {
         {
             let row: serde_json::Value = serde_json::from_slice(line)?;
             let file = files.get(results.len()).ok_or_else(protocol)?;
-            if row["path"].as_str() != Some(file.path.to_string_lossy().as_ref()) {
+            if row["path"].as_str() != Some(file.to_string_lossy().as_ref()) {
                 return Err(protocol());
             }
             let result = &row["result"];
@@ -586,6 +605,30 @@ mod tests {
     }
 
     #[test]
+    fn absent_or_invalid_component_stays_offline_and_uses_builtin_recognition() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let app = Magika::new(root.path());
+        let provider = app.clone();
+        let service = crate::recognition::Service::new(move || provider.reader().ok());
+        let input = root.path().join("photo.dat");
+        image::RgbImage::new(5, 2)
+            .save_with_format(&input, image::ImageFormat::Png)
+            .unwrap();
+        let check = || -> io::Result<()> {
+            let report = service.start().identify(&[&input], &false.into())?;
+            assert!(report.limited);
+            assert_eq!(report.files[0].as_ref().unwrap().extensions, ["png"]);
+            Ok(())
+        };
+        check()?;
+        assert!(!app.exe.exists());
+        fs::write(&app.exe, "wrong version")?;
+        check()?;
+        assert_eq!(fs::read(&app.exe)?, b"wrong version");
+        Ok(())
+    }
+
+    #[test]
     fn invalid_import_never_replaces_an_installed_copy() -> io::Result<()> {
         let root = tempfile::tempdir()?;
         let app = Magika::new(root.path());
@@ -610,6 +653,9 @@ mod tests {
     fn official_import_and_removal() -> io::Result<()> {
         let root = tempfile::tempdir()?;
         let app = Magika::new(root.path());
+        let provider = app.clone();
+        let service = crate::recognition::Service::new(move || provider.reader().ok());
+        assert!(service.start().cache_key().is_none());
         let archive = std::env::var_os("MAGIKA_TEST_ARCHIVE").ok_or(io::ErrorKind::NotFound)?;
         let op = Operation::new(Stage::Importing);
         app.install(Some(Path::new(&archive)), &op)?;
@@ -627,19 +673,30 @@ mod tests {
         }
         fs::write(album.path().join("plain"), &original)?;
         let scope = crate::library::repair::Scope::new(album.path(), root.path(), vec![])?;
-        let mut pair = crate::library::scan(album.path())?.items;
+        let mut pair = crate::library::Library::default()
+            .refresh(album.path(), root.path(), &service, &false.into())?
+            .items;
+        assert!(pair.iter().all(|e| e.dimensions == Some((4, 2))));
         pair.truncate(2);
         pair[1].path = album.path().join("missing");
-        let mixed = app.reader()?.identify(&pair)?;
+        let mixed = app.reader()?.identify(&[&pair[0].path, &pair[1].path])?;
         assert!(mixed[0].is_some() && mixed[1].is_none());
-        let mut plan = scope.scan(None, true, &app.reader()?, &false.into())?;
+        let mut plan = scope.scan(None, true, &service, &false.into())?;
+        assert!(!plan.limited);
         assert_eq!(plan.total, 142);
         assert_eq!(plan.rows.len(), 2);
         plan.apply(&scope, false);
         assert_eq!(plan.changed, 1);
         assert_eq!(fs::read(album.path().join("错 名.png"))?, original);
-        assert!(album.path().join("plain").exists());
+        let plain = album.path().join("plain");
+        assert!(plain.exists());
+        let started = service.start();
+        assert!(started.cache_key().is_some());
         app.uninstall()?;
+        let report = started.identify(&[&plain], &false.into())?;
+        assert!(report.limited);
+        assert_eq!(report.files[0].as_ref().unwrap().extensions, ["png"]);
+        assert!(service.start().cache_key().is_none());
         assert_eq!(app.status()?, Status::Absent);
         Ok(())
     }

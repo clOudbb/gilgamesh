@@ -1,8 +1,5 @@
 use super::*;
-use crate::{
-    library::repair::{Plan, Scope, category},
-    magika::{Magika, Status},
-};
+use crate::library::repair::{Plan, Scope, category};
 use gpui_kit::component::{Disableable, checkbox::Checkbox};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -33,9 +30,6 @@ impl Desktop {
         win.focus(&self.focus, cx);
         if let Err(e) = self.db.repair_scope(&key) {
             self.notice = Some(e.into());
-        } else if self.component.busy.is_some() || self.component.status != Some(Status::Ready) {
-            self.navigate(Screen::Settings(Section::Components), win, cx);
-            self.notice = Some("校准需要 Magika，请先完成安装或更新".into());
         } else if file.is_some() {
             self.detect_files(key, file, false, cx);
         } else {
@@ -80,12 +74,12 @@ impl Desktop {
             self.db.data.repair_root_only = !recursive;
             self.save();
         }
-        let app = Magika::new(&self.db.root);
+        let recognition = self.recognition.clone();
         let stop = Arc::new(AtomicBool::new(false));
         self.show_repair(Repair::Scanning(stop.clone()), cx);
         let cancelled = stop.clone();
         let task = cx.background_executor().spawn(async move {
-            let plan = scope.scan(file, recursive, &app.reader()?, &stop)?;
+            let plan = scope.scan(file, recursive, &recognition, &stop)?;
             Ok::<_, std::io::Error>(Batch { key, scope, plan })
         });
         cx.spawn(async move |view, cx| {
@@ -293,6 +287,10 @@ impl Desktop {
                         "检测 {} 项 · 可校准 {count} 项 · 失败 {} 项",
                         plan.total, plan.failed
                     ));
+                    if plan.limited {
+                        content =
+                            content.child(label("识别组件不可用时，仅检查内置支持的图片格式。", p));
+                    }
                     if count > 0 {
                         content = content.child(
                             row()

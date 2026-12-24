@@ -18,7 +18,11 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants},
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
-use std::{collections::VecDeque, path::PathBuf, sync::Arc};
+use std::{
+    collections::VecDeque,
+    path::PathBuf,
+    sync::{Arc, atomic::AtomicBool},
+};
 
 type Cx<'a> = Context<'a, Desktop>;
 
@@ -128,7 +132,7 @@ impl Asset for Photo {
 async fn decode(source: Photo) -> Option<Arc<RenderImage>> {
     const THUMBNAIL: u32 = 512;
     const MAX_BYTES: u64 = 192 * 1024 * 1024;
-    let mut reader = image::ImageReader::open(source.path).ok()?;
+    let mut reader = crate::recognition::image_reader(&source.path).ok()?;
     let mut limits = image::Limits::default();
     limits.max_alloc = Some(MAX_BYTES);
     limits.max_image_width = Some(24000);
@@ -193,6 +197,8 @@ fn apply_theme(dark: Option<bool>, win: &mut Window, cx: &mut Cx) {
 }
 impl Drop for Desktop {
     fn drop(&mut self) {
+        self.refresh_stop
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         self.shutdown()
     }
 }
@@ -255,11 +261,12 @@ pub struct Desktop {
     preview_asset: Option<Photo>,
     reveal: bool,
     dialog: Option<Dialog>,
-    library: Library,
+    library: Arc<Library>,
+    recognition: crate::recognition::Service,
     indices: Vec<usize>,
     selection: Option<usize>,
     busy: bool,
-    generation: u64,
+    refresh_stop: Arc<AtomicBool>,
     notice: Option<String>,
     focus: FocusHandle,
     scroll: UniformListScrollHandle,
@@ -270,6 +277,7 @@ impl Desktop {
     pub fn new(
         db: Store,
         engines: Arc<crate::core::Engines>,
+        recognition: crate::recognition::Service,
         window: &mut Window,
         cx: &mut Cx,
     ) -> Self {
@@ -311,11 +319,12 @@ impl Desktop {
             preview_asset: None,
             reveal: false,
             dialog: None,
-            library: Library::default(),
+            library: Arc::default(),
+            recognition,
             indices: Vec::new(),
             selection: None,
             busy: false,
-            generation: 0,
+            refresh_stop: Arc::default(),
             notice: None,
             focus,
             scroll: UniformListScrollHandle::new(),
@@ -346,7 +355,7 @@ impl Desktop {
         self.preview = None;
         self.dialog = None;
         self.source_details = false;
-        self.library = Library::default();
+        self.library = Arc::default();
         self.selection = None;
         self.indices.clear();
         self.kind = library::Kind::All;
@@ -399,22 +408,27 @@ impl Desktop {
     }
 
     fn refresh(&mut self, cx: &mut Cx) {
-        self.generation += 1;
+        use std::sync::atomic::Ordering;
+        self.refresh_stop.store(true, Ordering::Relaxed);
         let Some(dir) = self.db.data.current_folder().map(PathBuf::from) else {
             self.busy = false;
             cx.notify();
             return;
         };
-        let generation = self.generation;
+        self.refresh_stop = Arc::default();
+        let stop = self.refresh_stop.clone();
+        let cancelled = stop.clone();
+        let recognition = self.recognition.clone();
+        let previous = self.library.clone();
         self.busy = true;
         let private = self.db.root.clone();
         let scan = cx
             .background_executor()
-            .spawn(async move { library::browse(&dir, &private) });
+            .spawn(async move { previous.refresh(&dir, &private, &recognition, &stop) });
         cx.spawn(async move |view, cx| {
             let result = scan.await;
             let _ = view.update(cx, |app, cx| {
-                if app.generation != generation {
+                if cancelled.load(Ordering::Relaxed) {
                     return;
                 }
                 app.busy = false;
@@ -427,7 +441,7 @@ impl Desktop {
                         app.selection = path
                             .and_then(|path| library.items.iter().position(|i| &i.path == path));
                         app.preview = None;
-                        app.library = library;
+                        app.library = Arc::new(library);
                         app.filter(cx);
                     }
                     Err(e) => app.notice = Some(format!("无法读取目录 · {e}")),
@@ -997,5 +1011,40 @@ impl Render for Desktop {
                         ))),
                 )
             })
+    }
+}
+
+#[cfg(test)]
+mod photo_tests {
+    use super::{Photo, decode};
+    use crate::library::{self, Kind, Order};
+    use std::{
+        fs,
+        future::Future,
+        task::{Context, Poll, Waker},
+    };
+
+    #[test]
+    fn external_extension_change_keeps_the_image_visible_and_decodable() {
+        let root = tempfile::tempdir().unwrap();
+        let original = root.path().join("photo.png");
+        let renamed = root.path().join("photo.jpg");
+        image::RgbImage::new(8, 5).save(&original).unwrap();
+        let before = library::scan(root.path()).unwrap();
+        fs::rename(&original, &renamed).unwrap();
+        let after = library::scan(root.path()).unwrap();
+        assert_eq!(after.items.len(), 1);
+        let entry = &after.items[0];
+        assert_eq!(entry.path, renamed);
+        assert_eq!(entry.dimensions, before.items[0].dimensions);
+        assert_eq!(entry.detected.as_deref(), Some("png"));
+        assert_eq!(after.find("", Kind::Images, Order::Name), [0]);
+        for preview in [false, true] {
+            let mut load = std::pin::pin!(decode(Photo::new(entry, preview)));
+            assert!(matches!(
+                load.as_mut().poll(&mut Context::from_waker(Waker::noop())),
+                Poll::Ready(Some(_))
+            ));
+        }
     }
 }
