@@ -56,6 +56,11 @@ def render(data, artifacts):
         lines.append(f"\n[magika.artifacts.{target}]")
         lines.append(f'url = "{url(data["magika"]["version"], target)}"')
         lines.append(f'member = "{member}"')
+        for field in ("size", "binary_size"):
+            size = asset[field]
+            if type(size) is not int or size <= 0:
+                raise ValueError(f"Invalid {field} for {target}")
+            lines.append(f'{field} = {size}')
         for field in ("sha256", "binary_sha256"):
             digest = asset[field]
             if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
@@ -102,7 +107,8 @@ def resolve(read=fetch):
         else:
             with tarfile.open(fileobj=io.BytesIO(blob), mode="r:xz") as package:
                 binary = package.extractfile(member).read()
-        artifacts[target] = dict(sha256=digest, binary_sha256=hashlib.sha256(binary).hexdigest())
+        artifacts[target] = dict(size=len(blob), binary_size=len(binary),
+                                 sha256=digest, binary_sha256=hashlib.sha256(binary).hexdigest())
     return render(data, artifacts)
 
 

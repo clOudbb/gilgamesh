@@ -219,6 +219,7 @@ impl Gallery {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         if let Some(path) = config {
+            crate::proxy::Client::Requests.configure(&mut command);
             command.arg("--config-json").arg(path).args([
                 "--no-input",
                 "--no-colors",

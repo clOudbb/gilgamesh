@@ -20,6 +20,9 @@ class BackendLockTests(unittest.TestCase):
             parsed = tomllib.loads(original)
             asset = next(iter(parsed["magika"]["artifacts"].values()))
             for old, new in [(parsed["gallery-dl"]["version"], "0.0.0"),
+                             (f'size = {asset["size"]}', 'size = 0'),
+                             (f'binary_size = {asset["binary_size"]}', 'binary_size = true'),
+                             (f'size = {asset["size"]}\n', ''),
                              (asset["sha256"], "abc"), (asset["binary_sha256"], ""),
                              (asset["url"], "https://invalid.example/magika")]:
                 with self.subTest(field=new), self.assertRaises(ValueError):

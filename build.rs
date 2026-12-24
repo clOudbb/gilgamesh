@@ -33,6 +33,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rustc-env=MAGIKA_VERSION={}", version("magika")?);
     let target = env::var("TARGET")?;
     if let Some(artifact) = assets.get(&target) {
+        for field in ["size", "binary_size"] {
+            let value = artifact
+                .get(field)
+                .and_then(toml::Value::as_integer)
+                .filter(|&n| n > 0)
+                .ok_or("Invalid Magika size")?;
+            println!("cargo:rustc-env=MAGIKA_{}={value}", field.to_uppercase());
+        }
         for field in ["url", "member", "sha256", "binary_sha256"] {
             let value = artifact[field].as_str().ok_or("Invalid Magika artifact")?;
             if value.contains(['\n', '\r']) {

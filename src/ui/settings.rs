@@ -140,13 +140,21 @@ impl Desktop {
             .children(sections.into_iter().map(|section| {
                 let selected = section == active;
                 let label = section.title();
+                let indicator = if section == Section::Components {
+                    self.component.indicator(p)
+                } else {
+                    None
+                };
                 let contents = row()
                     .w_full()
                     .gap_3()
                     .child(glyph(section.icon(), 17.))
                     .child(label)
                     .child(div().flex_1())
-                    .when(selected, |v| v.child(glyph("check", 15.)));
+                    .when(selected && indicator.is_none(), |v| {
+                        v.child(glyph("check", 15.))
+                    })
+                    .when_some(indicator, |v, ring| v.child(ring));
                 Button::new(label)
                     .ghost()
                     .w_full()

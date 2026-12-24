@@ -15,11 +15,15 @@ delivery = "on-demand"
 [magika.artifacts.aarch64-apple-darwin]
 url = "https://github.com/google/magika/releases/download/cli/v2.0.0-rc.1/magika-cli-aarch64-apple-darwin.tar.xz"
 member = "magika-cli-aarch64-apple-darwin/magika"
+size = 8254392
+binary_size = 35023120
 sha256 = "20a589d63d0bcaae4f86c2dd4e7665f3367773d7e1be308154e4035d7ba92e20"
 binary_sha256 = "1c93c06408f72975799a5393de919662416f5f5ff7bb0f2e0bd4dd0baace51e6"
 
 [magika.artifacts.x86_64-pc-windows-msvc]
 url = "https://github.com/google/magika/releases/download/cli/v2.0.0-rc.1/magika-cli-x86_64-pc-windows-msvc.zip"
 member = "magika.exe"
+size = 13312124
+binary_size = 33172480
 sha256 = "1296f37ed46ad94b92032adade8f6b7fd5899ea56071f29c0dc41502c0f08c5f"
 binary_sha256 = "0b6655e5b8a323f7601c7a935b278d8872089c1d5c8c7a594ce327062f6221ec"

@@ -3,7 +3,9 @@ use std::{
     fs::{self, File},
     io::{self, Read},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
+    sync::{Mutex, MutexGuard},
+    time::{Duration, Instant},
 };
 
 pub const VERSION: &str = env!("MAGIKA_VERSION");
@@ -20,6 +22,71 @@ pub enum Status {
     Absent,
     Mismatch,
     Ready,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    Checking,
+    Connecting,
+    Waiting,
+    Downloading {
+        received: u64,
+        total: u64,
+        rate: Option<u64>,
+    },
+    Cancelling,
+    Importing,
+    VerifyArchive,
+    Extract,
+    VerifyBinary,
+    Activate,
+    Removing,
+}
+
+impl Stage {
+    pub fn can_cancel(self) -> bool {
+        matches!(
+            self,
+            Self::Connecting | Self::Waiting | Self::Downloading { .. }
+        )
+    }
+}
+
+// The download-to-install transition and cancel must agree on who won the race.
+pub struct Operation(Mutex<Stage>);
+
+impl Operation {
+    pub fn new(stage: Stage) -> Self {
+        Self(Mutex::new(stage))
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Stage> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn stage(&self) -> Stage {
+        *self.lock()
+    }
+
+    pub fn cancel(&self) {
+        let mut stage = self.lock();
+        if stage.can_cancel() {
+            *stage = Stage::Cancelling;
+        }
+    }
+
+    fn advance(&self, next: Stage) -> io::Result<()> {
+        let mut stage = self.lock();
+        if *stage == Stage::Cancelling {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        *stage = next;
+        Ok(())
+    }
+}
+
+fn locked_size(value: Option<&str>) -> Option<u64> {
+    value?.parse().ok()
 }
 
 #[derive(Clone)]
@@ -71,6 +138,132 @@ fn matches_digest(path: &Path, expected: &str) -> io::Result<bool> {
     Ok(digest.eq_ignore_ascii_case(expected))
 }
 
+fn wait_for_download(
+    child: &mut Child,
+    archive: &Path,
+    total: u64,
+    op: &Operation,
+) -> io::Result<()> {
+    let result = monitor_download(child, archive, total, op);
+    if result.is_err() {
+        // Release the output file before the staging directory is removed on Windows.
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    result
+}
+
+fn download_error(code: Option<i32>, response: &str) -> io::Error {
+    let mut codes = response
+        .split_whitespace()
+        .filter_map(|n| n.parse::<u16>().ok());
+    let http = codes.next().unwrap_or_default();
+    let tunnel = codes.next().unwrap_or_default();
+    if tunnel == 407 || http == 407 {
+        return io::Error::other("代理要求身份验证，请检查代理设置");
+    }
+    if tunnel >= 400 {
+        return io::Error::other(format!("代理连接失败（HTTP {tunnel}）"));
+    }
+    if http >= 400 {
+        return io::Error::other(format!(
+            "下载源返回 HTTP {http}，请稍后重试或导入官方安装包"
+        ));
+    }
+    io::Error::other(match code {
+        Some(5 | 97) => "代理服务器不可用，请检查代理设置",
+        Some(6) => "无法解析下载源域名，请检查网络或 DNS",
+        Some(7) => "无法连接下载源或代理服务器",
+        Some(23) => "无法写入安装包，请检查磁盘空间和写入权限",
+        Some(28) => "下载超时，请检查网络和代理设置",
+        Some(35 | 60) => "无法建立安全连接，请检查系统时间、证书和代理设置",
+        _ => "请检查网络后重试，或导入官方安装包",
+    })
+}
+
+fn check_idle(received: u64, idle: Duration) -> io::Result<()> {
+    if received == 0 && idle >= Duration::from_secs(20) {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "20 秒内未收到安装包数据，请检查网络和代理设置",
+        ));
+    }
+    if idle >= Duration::from_secs(30) {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "下载已停滞 30 秒，请检查网络后重试",
+        ));
+    }
+    Ok(())
+}
+
+fn monitor_download(
+    child: &mut Child,
+    archive: &Path,
+    total: u64,
+    op: &Operation,
+) -> io::Result<()> {
+    let mut sample = Instant::now();
+    let mut last_write = sample;
+    let mut last_size = 0;
+    let mut previous = 0;
+    let mut rate = None;
+    loop {
+        if op.stage() == Stage::Cancelling {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        if let Some(status) = child.try_wait()? {
+            return if status.success() {
+                Ok(())
+            } else {
+                // Only read curl's numeric status codes. Never expose signed redirects or credentials.
+                let mut response = String::new();
+                if let Some(stdout) = child.stdout.take() {
+                    let _ = stdout.take(32).read_to_string(&mut response);
+                }
+                Err(download_error(status.code(), &response))
+            };
+        }
+        // curl creates the file only after connecting. Sample disk writes, not its localized meter.
+        let received = match archive.metadata() {
+            Ok(meta) => meta.len(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
+            Err(e) => return Err(e),
+        };
+        if received > total {
+            return Err(io::Error::other("安装包大小与当前版本不符"));
+        }
+        if received > last_size {
+            last_write = Instant::now();
+            last_size = received;
+        }
+        let idle = last_write.elapsed();
+        check_idle(received, idle)?;
+        if received == 0 {
+            if idle >= Duration::from_secs(2) && op.stage() == Stage::Connecting {
+                op.advance(Stage::Waiting)?;
+            }
+            sample = Instant::now();
+        } else {
+            let elapsed = sample.elapsed();
+            if (rate.is_none() && elapsed >= Duration::from_millis(100))
+                || elapsed >= Duration::from_millis(500)
+            {
+                rate =
+                    Some((received.saturating_sub(previous) as f64 / elapsed.as_secs_f64()) as u64);
+                previous = received;
+                sample = Instant::now();
+            }
+            op.advance(Stage::Downloading {
+                received,
+                total,
+                rate,
+            })?;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 impl Magika {
     pub fn new(root: &Path) -> Self {
         Self {
@@ -83,6 +276,9 @@ impl Magika {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Status::Absent),
             Err(e) => return Err(e),
             Ok(meta) if !meta.is_file() => return Err(io::Error::other("组件路径异常")),
+            Ok(meta) if Some(meta.len()) != locked_size(option_env!("MAGIKA_BINARY_SIZE")) => {
+                return Ok(Status::Mismatch);
+            }
             _ => {}
         }
         if let Some(expected) = option_env!("MAGIKA_BINARY_SHA256")
@@ -111,7 +307,14 @@ impl Magika {
         fs::remove_file(&self.exe)
     }
 
-    pub fn install(&self, local: Option<&Path>) -> io::Result<()> {
+    pub fn install(&self, local: Option<&Path>, op: &Operation) -> io::Result<()> {
+        op.advance(if local.is_some() {
+            Stage::Importing
+        } else {
+            Stage::Connecting
+        })?;
+        let total = locked_size(option_env!("MAGIKA_SIZE"))
+            .ok_or_else(|| io::Error::other("此平台暂不支持 Magika"))?;
         let url = URL.ok_or_else(|| io::Error::other("此平台暂不支持 Magika"))?;
         let stage = tempfile::tempdir_in(self.exe.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
         let archive = stage.path().join("archive");
@@ -123,32 +326,42 @@ impl Magika {
             if io::copy(&mut source, &mut File::create(&archive)?)? > MAX_PACKAGE {
                 return Err(io::Error::other("安装包过大"));
             }
-        } else if !system("curl")?
-            .args([
-                "-q",
-                "--fail",
-                "--silent",
-                "--location",
-                "--proto",
-                "=https",
-                "--proto-redir",
-                "=https",
-                "--max-time",
-                "180",
-                "--max-filesize",
-                &MAX_PACKAGE.to_string(),
-                "--output",
-            ])
-            .arg(&archive)
-            .arg(url)
-            .status()?
-            .success()
+        } else {
+            let mut curl = system("curl")?;
+            crate::proxy::Client::CurlHttps.configure(&mut curl);
+            let mut child = curl
+                .args([
+                    "-q",
+                    "--fail",
+                    "--silent",
+                    "--location",
+                    "--proto",
+                    "=https",
+                    "--proto-redir",
+                    "=https",
+                    "--connect-timeout",
+                    "12",
+                    "--max-time",
+                    "180",
+                    "--max-filesize",
+                    &MAX_PACKAGE.to_string(),
+                    "--write-out",
+                    "%{http_code} %{http_connect}",
+                    "--output",
+                ])
+                .arg(&archive)
+                .arg(url)
+                .stdout(Stdio::piped())
+                .spawn()?;
+            wait_for_download(&mut child, &archive, total, op)?;
+        }
+        op.advance(Stage::VerifyArchive)?;
+        if archive.metadata()?.len() != total
+            || !matches_digest(&archive, option_env!("MAGIKA_SHA256").unwrap_or_default())?
         {
-            return Err(io::Error::other("下载失败，请重试或导入官方安装包"));
+            return Err(io::Error::other("请核对安装包的版本和平台"));
         }
-        if !matches_digest(&archive, option_env!("MAGIKA_SHA256").unwrap_or_default())? {
-            return Err(io::Error::other("安装包校验失败，请核对版本和平台"));
-        }
+        op.advance(Stage::Extract)?;
         // Extract only the pinned member to a new file, never paths supplied by the archive.
         let candidate = Self::new(stage.path());
         if !system("tar")?
@@ -158,9 +371,12 @@ impl Magika {
             .stdout(File::create(&candidate.exe)?)
             .status()?
             .success()
-            || candidate.status()? != Status::Ready
         {
-            return Err(io::Error::other("组件解包或校验失败"));
+            return Err(io::Error::other("无法解压组件"));
+        }
+        op.advance(Stage::VerifyBinary)?;
+        if candidate.status()? != Status::Ready {
+            return Err(io::Error::other("组件校验失败"));
         }
         #[cfg(unix)]
         {
@@ -172,6 +388,7 @@ impl Magika {
         if !probe.status.success() || !version.split_whitespace().take(2).eq(["magika", VERSION]) {
             return Err(io::Error::other("Magika 版本或运行环境不匹配"));
         }
+        op.advance(Stage::Activate)?;
         // Both paths are on the same volume. Keep a working installation until the last step.
         fs::rename(candidate.exe, &self.exe)
     }
@@ -229,6 +446,62 @@ mod tests {
     use super::*;
 
     #[test]
+    fn download_timeouts_distinguish_no_data_from_a_stall() {
+        assert!(Stage::Waiting.can_cancel());
+        assert!(check_idle(0, Duration::from_secs(19)).is_ok());
+        assert_eq!(
+            check_idle(0, Duration::from_secs(20)).unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+        assert!(check_idle(100, Duration::from_secs(20)).is_ok());
+        assert_eq!(
+            check_idle(100, Duration::from_secs(30)).unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+    }
+
+    #[test]
+    fn network_errors_distinguish_proxy_from_origin() {
+        assert!(
+            download_error(Some(22), "403 200")
+                .to_string()
+                .contains("下载源返回 HTTP 403")
+        );
+        assert!(
+            download_error(Some(56), "000 407")
+                .to_string()
+                .contains("代理要求身份验证")
+        );
+        assert!(
+            download_error(Some(97), "000 000")
+                .to_string()
+                .contains("代理")
+        );
+        assert!(download_error(Some(28), "").to_string().contains("超时"));
+    }
+
+    #[test]
+    #[ignore = "downloads the official release twice; also run without proxy environment variables"]
+    fn online_install_and_reinstall() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let app = Magika::new(root.path());
+        for before in [Status::Absent, Status::Ready] {
+            assert_eq!(app.status()?, before);
+            let op = Operation::new(Stage::Connecting);
+            let start = Instant::now();
+            app.install(None, &op)?;
+            assert_eq!(op.stage(), Stage::Activate);
+            assert_eq!(app.status()?, Status::Ready);
+            assert_eq!(fs::read_dir(root.path())?.count(), 1);
+            eprintln!(
+                "{before:?} -> Ready in {:.2}s",
+                start.elapsed().as_secs_f64()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn startup_only_updates_existing_mismatched_installations() -> io::Result<()> {
         let root = tempfile::tempdir()?;
         let app = Magika::new(root.path());
@@ -240,12 +513,74 @@ mod tests {
     }
 
     #[test]
+    fn cancellation_stops_a_stalled_download_and_reaps_curl() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let archive = root.path().join("partial");
+        fs::write(&archive, b"part")?;
+        // Hold curl at its config prompt without making a network request.
+        let mut child = system("curl")?
+            .args(["-q", "--config", "-"])
+            .stdin(Stdio::piped())
+            .spawn()?;
+        let op = Operation::new(Stage::Connecting);
+        let observed = std::thread::scope(|scope| {
+            let cancel = scope.spawn(|| {
+                let start = Instant::now();
+                while op.stage() == Stage::Connecting && start.elapsed() < Duration::from_secs(3) {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                let stage = op.stage();
+                op.cancel();
+                stage
+            });
+            let result = wait_for_download(&mut child, &archive, 10, &op);
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+            cancel.join().unwrap()
+        });
+        assert!(matches!(
+            observed,
+            Stage::Downloading {
+                received: 4,
+                total: 10,
+                ..
+            }
+        ));
+        assert!(child.try_wait()?.is_some());
+        assert!(op.advance(Stage::VerifyArchive).is_err());
+        assert_eq!(op.stage(), Stage::Cancelling);
+        Ok(())
+    }
+
+    #[test]
+    fn cancellation_only_applies_before_verification() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let app = Magika::new(root.path());
+        fs::write(&app.exe, "previous")?;
+        let op = Operation::new(Stage::Connecting);
+        op.cancel();
+        assert_eq!(
+            app.install(None, &op).unwrap_err().kind(),
+            io::ErrorKind::Interrupted
+        );
+        assert_eq!(fs::read(&app.exe)?, b"previous");
+        assert_eq!(fs::read_dir(root.path())?.count(), 1);
+
+        let op = Operation::new(Stage::Connecting);
+        op.advance(Stage::VerifyArchive)?;
+        op.cancel();
+        assert_eq!(op.stage(), Stage::VerifyArchive);
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "downloads the official pinned Magika release"]
     fn online_upgrade() -> io::Result<()> {
         let root = tempfile::tempdir()?;
         let app = Magika::new(root.path());
         fs::write(&app.exe, "old")?;
-        app.reconcile(|| app.install(None))?;
+        let op = Operation::new(Stage::Checking);
+        app.reconcile(|| app.install(None, &op))?;
+        assert_eq!(op.stage(), Stage::Activate);
         assert_eq!(app.status()?, Status::Ready);
         app.reconcile(|| panic!("matching installation must remain offline"))
     }
@@ -259,7 +594,11 @@ mod tests {
         assert_eq!(app.status()?, Status::Mismatch);
         let bad = root.path().join("untrusted.zip");
         fs::write(&bad, "bad")?;
-        assert!(app.install(Some(&bad)).is_err());
+        let op = Operation::new(Stage::Importing);
+        assert!(app.install(Some(&bad), &op).is_err());
+        if URL.is_some() {
+            assert_eq!(op.stage(), Stage::VerifyArchive);
+        }
         assert_eq!(fs::read(&app.exe)?, b"previous");
         app.uninstall()?;
         assert_eq!(app.status()?, Status::Absent);
@@ -272,7 +611,9 @@ mod tests {
         let root = tempfile::tempdir()?;
         let app = Magika::new(root.path());
         let archive = std::env::var_os("MAGIKA_TEST_ARCHIVE").ok_or(io::ErrorKind::NotFound)?;
-        app.install(Some(Path::new(&archive)))?;
+        let op = Operation::new(Stage::Importing);
+        app.install(Some(Path::new(&archive)), &op)?;
+        assert_eq!(op.stage(), Stage::Activate);
         assert_eq!(app.status()?, Status::Ready);
         app.reconcile(|| panic!("no download expected"))?;
         let album = tempfile::tempdir()?;

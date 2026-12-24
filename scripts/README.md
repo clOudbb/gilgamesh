@@ -36,7 +36,7 @@ macOS 应用位于 `target/desktop/Gilgamesh.app`，Windows 可执行文件位�
 
 ## 下载引擎版本检查
 
-在根目录编辑 [Backends.toml](../Backends.toml) 的精确版本，运行 `python3 scripts/backends.py lock`。工具从 Google 官方 Release 获取两端的 Magika，校对发布摘要并生成归档及可执行文件的 SHA-256。核对来源、版本和摘要后一起提交清单与 [Backends.lock](../Backends.lock)。Magika 允许固定到指定的 2.x RC，交付前在双端验证 CLI。运行 `python3 scripts/backends.py check` 离线检查一致性，常规构建不会联网刷新锁文件。Rust 构建只内嵌目标平台的安装信息，开发与发行脚本根据同一把锁安装 gallery-dl 和独立固定的 Python 依赖。
+在根目录编辑 [Backends.toml](../Backends.toml) 的精确版本，运行 `python3 scripts/backends.py lock`。工具从 Google 官方 Release 获取两端的 Magika，校对发布摘要并记录归档及可执行文件的字节数和 SHA-256。核对来源、版本、大小和摘要后一起提交清单与 [Backends.lock](../Backends.lock)。Magika 允许固定到指定的 2.x RC，交付前在双端验证 CLI。运行 `python3 scripts/backends.py check` 离线检查一致性，常规构建不会联网刷新锁文件。Rust 构建只内嵌目标平台的安装信息，开发与发行脚本根据同一把锁安装 gallery-dl 和独立固定的 Python 依赖。
 
 打标签前在准备发布的分支运行 [Prepare desktop update](../.github/workflows/updates.yml)，默认模式 `check` 只把报告写入运行摘要。也可以随时在本地运行 `python3 scripts/check_engines.py`，Windows 用 `py -3 scripts/check_engines.py`。查询只需要 Python 标准库。
 
@@ -100,9 +100,10 @@ python scripts/test_updates.py
 
 ## 识别组件验收
 
-在 macOS arm64 和 Windows x64 分别执行以下命令。在线升级测试会在临时目录从官方地址获取锁定产物并验证 CLI，导入测试额外覆盖真实错标图片、分批检测及内容保留。后者须将环境变量 `MAGIKA_TEST_ARCHIVE` 指向本平台的官方原始归档。两项均不读写用户安装状态。
+在 macOS arm64 和 Windows x64 分别执行以下命令。首装与重装测试会下载两次锁定的官方安装包。验证系统代理时，仅对测试进程取消大小写两种形式的 `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY` 和 `NO_PROXY`，保持系统代理开启。在线升级测试会替换不匹配的旧版本。导入测试额外覆盖真实错标图片、分批检测及内容保留，须将环境变量 `MAGIKA_TEST_ARCHIVE` 指向本平台的官方原始归档。三项均使用临时目录，不读写用户安装状态。
 
 ```sh
+cargo test --locked magika::tests::online_install_and_reinstall -- --ignored --nocapture
 cargo test --locked magika::tests::online_upgrade -- --ignored
 cargo test --locked magika::tests::official_import_and_removal -- --ignored
 ```
